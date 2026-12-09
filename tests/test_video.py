@@ -209,7 +209,6 @@ def test_ffmpeg_arguments_are_locked_down() -> None:
         make_frame(3001), "card.png", "cover.png", "in.mp4", "out.mp4", audio=False
     )
     assert arguments.count("-protocol_whitelist") == 3
-    assert arguments[arguments.index("-i") - 2 : arguments.index("-i")] == ["-framerate", "30"]
     source = arguments.index("in.mp4")
     # The clip is read only as a local MP4 file, trimmed to 60 seconds.
     assert arguments[source - 7 : source] == [
@@ -223,10 +222,11 @@ def test_ffmpeg_arguments_are_locked_down() -> None:
     ]
     assert "-an" in arguments
     graph = arguments[arguments.index("-filter_complex") + 1]
-    # Tall cards are scaled to fit Telegram-friendly dimensions, with even sizes.
-    assert f":{MAX_OUTPUT_HEIGHT}:flags" in graph
-    assert "overlay=x=100+(640-w)/2:y=200+(360-h)/2" in graph
-    assert "[2:v]overlay=x=100:y=200:eof_action=repeat" in graph
+    # Tall cards are pre-scaled once before looping, with even sizes.
+    assert f"[0:v]scale=690:{MAX_OUTPUT_HEIGHT}:flags=lanczos" in graph
+    assert "loop=loop=-1:size=1:start=0,fps=30[bg]" in graph
+    assert "overlay=x=64+(409-w)/2:y=128+(230-h)/2" in graph
+    assert "[cov]overlay=x=64:y=128:eof_action=repeat:format=yuv420[out]" in graph
 
 
 async def test_composer_without_ffmpeg_is_unavailable() -> None:
@@ -406,3 +406,45 @@ async def test_x_api_playable_video_without_preview_reaches_video_command() -> N
         await app.process_update(update(app, "/video https://x.com/jack/status/20"))
         service.media.load_video.assert_awaited_once_with(f"{CDN}/a.mp4")
         assert any(name == "sendVideo" for name, _ in transport.calls)
+
+
+async def test_composer_cancel_during_write_waits_for_thread_and_cleans_tempdir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import tempfile
+    import threading
+
+    import xtoimage_bot.video as video_mod
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    created_dirs: list[Path] = []
+    real_tmpdir = tempfile.TemporaryDirectory
+
+    def tracking_tmpdir(**kwargs: Any) -> tempfile.TemporaryDirectory[str]:
+        td = real_tmpdir(dir=tmp_path, **kwargs)
+        created_dirs.append(Path(td.name))
+        return td
+
+    def slow_write(card: Path, cover: Path, clip: Path, frame: Frame, source: bytes) -> None:
+        card.write_bytes(frame.png)
+        loop.call_soon_threadsafe(started.set)
+        release.wait(timeout=5)
+        cover.write_bytes(frame.cover)
+        clip.write_bytes(source)
+
+    monkeypatch.setattr(video_mod.tempfile, "TemporaryDirectory", tracking_tmpdir)
+    monkeypatch.setattr(video_mod, "_write_inputs", slow_write)
+    composer = VideoComposer("/usr/bin/true")
+    task = asyncio.create_task(composer.compose(make_frame(), b"clip"))
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(created_dirs) == 1
+    assert not created_dirs[0].exists()

@@ -266,3 +266,27 @@ async def test_video_command_without_ffmpeg_never_fetches():
         await app.process_update(update(app, "/video https://x.com/jack/status/20"))
         provider.fetch.assert_not_awaited()
         assert any("isn’t set up" in p.get("text", "") for _, p in transport.calls)
+
+
+async def test_video_download_failure_cancels_inflight_render():
+    import asyncio
+    from dataclasses import replace
+
+    app, transport, service, provider, renderer = await make_app()
+    provider.fetch.return_value = replace(provider.fetch.return_value, media=(CLIP,))
+    cancelled = asyncio.Event()
+
+    async def slow_render(*args, **kwargs):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    renderer.render_frame.side_effect = slow_render
+    service.media.load_video.side_effect = UserError("The video could not be downloaded.")
+    async with app:
+        await app.process_update(update(app, "/video https://x.com/jack/status/20"))
+        assert cancelled.is_set()
+        assert any("could not be downloaded" in p.get("text", "") for _, p in transport.calls)
+        assert not service.admission.active
