@@ -65,12 +65,14 @@ async def fetch_bytes(
                 length = response.headers.get("content-length", "")
                 if length.isdecimal() and int(length) > limit:
                     raise UserError("The post or its media is too large to process safely.")
-                body = bytearray()
+                chunks: list[bytes] = []
+                total = 0
                 async for chunk in response.aiter_bytes(chunk_size=65536):
-                    body.extend(chunk)
-                    if len(body) > limit:
+                    total += len(chunk)
+                    if total > limit:
                         raise UserError("The post or its media is too large to process safely.")
-                return bytes(body)
+                    chunks.append(chunk)
+                return chunks[0] if len(chunks) == 1 else b"".join(chunks)
     except (TimeoutError, httpx.TimeoutException):
         raise UserError("The post provider took too long to respond. Please try again.") from None
     except httpx.HTTPError:

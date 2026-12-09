@@ -34,7 +34,7 @@ def main() -> None:
         raise SystemExit(str(error)) from None
     client = httpx.AsyncClient(
         follow_redirects=False,
-        limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
     )
     renderer = Renderer(
         executable_path=config.chromium_executable_path, max_concurrency=config.max_concurrency

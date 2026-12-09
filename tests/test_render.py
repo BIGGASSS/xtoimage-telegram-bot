@@ -277,17 +277,29 @@ async def test_close_is_idempotent_and_prevents_new_jobs(renderer: Renderer, pos
 def fake_browser_renderer() -> tuple[Renderer, object, object, object]:
     from unittest.mock import AsyncMock, MagicMock
 
-    from playwright.async_api import Browser, BrowserContext, Page
+    from playwright.async_api import Browser, BrowserContext, CDPSession, Page
 
     capture = MagicMock()
     capture.bounding_box = AsyncMock(return_value={"x": 0, "y": 0, "width": WIDTH, "height": 600})
-    capture.screenshot = AsyncMock(return_value=b"mock PNG bytes")
+    encoded = base64.b64encode(b"mock PNG bytes").decode("ascii")
+
+    async def cdp_send(method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main-frame"}}}
+        if method == "Page.captureScreenshot":
+            return {"data": encoded}
+        return {}
+
+    cdp = MagicMock(spec=CDPSession)
+    cdp.send = AsyncMock(side_effect=cdp_send)
     page = MagicMock(spec=Page)
     page.set_content = AsyncMock()
+    page.emulate_media = AsyncMock()
     page.locator.return_value = capture
     context = MagicMock(spec=BrowserContext)
     context.route = AsyncMock()
     context.new_page = AsyncMock(return_value=page)
+    context.new_cdp_session = AsyncMock(return_value=cdp)
     context.close = AsyncMock()
     browser = MagicMock(spec=Browser)
     browser.is_connected.return_value = True
@@ -295,13 +307,13 @@ def fake_browser_renderer() -> tuple[Renderer, object, object, object]:
     browser.close = AsyncMock()
     renderer = Renderer()
     renderer._browser = browser
-    return renderer, browser, context, capture
+    return renderer, browser, context, cdp
 
 
-async def test_context_disables_network_scripts_and_closes_after_render(post: Post) -> None:
+async def test_context_disables_network_scripts_reuses_pool_and_closes(post: Post) -> None:
     from unittest.mock import AsyncMock
 
-    renderer, browser, context, _ = fake_browser_renderer()
+    renderer, browser, context, cdp = fake_browser_renderer()
     result = await renderer.render(post, RenderAssets())
     assert result == b"mock PNG bytes"
     options = browser.new_context.call_args.kwargs
@@ -314,13 +326,30 @@ async def test_context_disables_network_scripts_and_closes_after_render(post: Po
     route = AsyncMock()
     await callback(route)
     route.abort.assert_awaited_once()
-    context.close.assert_awaited_once()
+    # Pooled context is cleared and reused on subsequent renders until close().
+    assert any(
+        call.args == ("Page.setDocumentContent", {"frameId": "main-frame", "html": ""})
+        for call in cdp.send.call_args_list
+    )
+    second = await renderer.render(post, RenderAssets(), "dark")
+    assert second == b"mock PNG bytes"
+    browser.new_context.assert_awaited_once()
+    context.close.assert_not_awaited()
     await renderer.close()
+    context.close.assert_awaited_once()
 
 
 async def test_render_timeout_returns_safe_error_and_closes_context(post: Post) -> None:
-    renderer, _, context, capture = fake_browser_renderer()
-    capture.screenshot.side_effect = TimeoutError("secret upstream URL must not reach user")
+    renderer, _, context, cdp = fake_browser_renderer()
+
+    async def fail_screenshot(
+        method: str, params: dict[str, object] | None = None
+    ) -> dict[str, object]:
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main-frame"}}}
+        raise TimeoutError("secret upstream URL must not reach user")
+
+    cdp.send.side_effect = fail_screenshot
     with pytest.raises(UserError, match="could not be rendered") as error:
         await renderer.render(post, RenderAssets())
     assert "secret" not in str(error.value)
@@ -329,16 +358,21 @@ async def test_render_timeout_returns_safe_error_and_closes_context(post: Post) 
 
 
 async def test_concurrent_close_drains_inflight_render_without_deadlock(post: Post) -> None:
-    renderer, browser, _, capture = fake_browser_renderer()
+    renderer, browser, context, cdp = fake_browser_renderer()
     screenshot_started = asyncio.Event()
     release_screenshot = asyncio.Event()
+    encoded = base64.b64encode(b"PNG").decode("ascii")
 
-    async def screenshot(**kwargs: object) -> bytes:
-        screenshot_started.set()
-        await release_screenshot.wait()
-        return b"PNG"
+    async def slow_send(method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main-frame"}}}
+        if method == "Page.captureScreenshot":
+            screenshot_started.set()
+            await release_screenshot.wait()
+            return {"data": encoded}
+        return {}
 
-    capture.screenshot.side_effect = screenshot
+    cdp.send.side_effect = slow_send
     render_task = asyncio.create_task(renderer.render(post, RenderAssets()))
     await screenshot_started.wait()
     close_tasks = [asyncio.create_task(renderer.close()), asyncio.create_task(renderer.close())]
@@ -347,6 +381,7 @@ async def test_concurrent_close_drains_inflight_render_without_deadlock(post: Po
     release_screenshot.set()
     async with asyncio.timeout(2):
         await asyncio.gather(render_task, *close_tasks)
+    context.close.assert_awaited_once()
     browser.close.assert_awaited_once()
     with pytest.raises(UserError, match="shutting down"):
         await renderer.render(post, RenderAssets())

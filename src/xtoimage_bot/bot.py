@@ -4,9 +4,11 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Coroutine
+from contextlib import suppress
 from dataclasses import replace
 from io import BytesIO
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction, ChatType
@@ -208,8 +210,10 @@ class BotService:
             # A video needs a download and an encode on top of the image.
             async with asyncio.timeout(240 if mode == "video" else 90):
                 action = ChatAction.UPLOAD_VIDEO if mode == "video" else ChatAction.UPLOAD_PHOTO
-                await context.bot.send_chat_action(message.chat_id, action)
-                post = await self.provider.fetch(link.id)
+                post, _ = await _run_both(
+                    self.provider.fetch(link.id),
+                    context.bot.send_chat_action(message.chat_id, action),
+                )
                 theme = self.themes.get(user.id, self.config.default_theme)
                 markup = InlineKeyboardMarkup(
                     [[InlineKeyboardButton("Open original post", url=post.url)]]
@@ -318,9 +322,16 @@ class BotService:
             )
         if not live.media.video_url:
             raise UserError("This post’s video can’t be downloaded. Try /image instead.")
-        assets = await self.media.load(post)
-        source = await self.media.load_video(live.media.video_url)
-        frame = await self.renderer.render_frame(post, assets, theme, live.slot)
+
+        async def prepare_frame() -> tuple[RenderAssets, Frame]:
+            loaded = await self.media.load(post)
+            rendered = await self.renderer.render_frame(post, loaded, theme, live.slot)
+            return loaded, rendered
+
+        (assets, frame), source = await _run_both(
+            prepare_frame(),
+            self.media.load_video(live.media.video_url),
+        )
         assert self.composer is not None
         result = await self.composer.compose(frame, source, audio=not live.media.animated)
         notes: list[str] = []
@@ -377,6 +388,32 @@ COMMANDS = [
     BotCommand("privacy", "Data handling and providers"),
     BotCommand("id", "Show your Telegram user ID"),
 ]
+
+
+async def _run_both[A, B](
+    first: Coroutine[Any, Any, A],
+    second: Coroutine[Any, Any, B],
+) -> tuple[A, B]:
+    """Run two coroutines concurrently, cancelling the sibling on first failure."""
+    task_a = asyncio.create_task(first)
+    task_b = asyncio.create_task(second)
+    try:
+        done, _ = await asyncio.wait((task_a, task_b), return_when=asyncio.FIRST_EXCEPTION)
+        for finished in done:
+            if finished.cancelled():
+                raise asyncio.CancelledError
+            exc = finished.exception()
+            if exc is not None:
+                raise exc
+        return await task_a, await task_b
+    except BaseException:
+        for task in (task_a, task_b):
+            if not task.done():
+                task.cancel()
+        for task in (task_a, task_b):
+            with suppress(BaseException):
+                await task
+        raise
 
 
 def _strip_warning(post: Post, warning: str) -> Post:
