@@ -156,7 +156,34 @@ test "video: real ffmpeg fits a previewless portrait GIF with non-square pixels 
     }
 }
 
-test "video: malformed MP4 and timeout are sanitized and both clean up" {
+priv layer ProbeTimeout: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("framecrc") {
+            assert cmd.timeout_ns == 10_000_000_000
+            fail std.sys.IoError { kind: .TimedOut, path: cmd.program.clone() }
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+@timeout(ms: 60_000)
+test "video: a probe timeout falls back to the preview and still encodes" {
+    provide { std.sys.Host, Draw } {
+        if !video_available() { return }
+        let temp = std.r#test.TempDir.with_prefix("probe")?
+        defer std.r#test.TempDir.close(move temp)?
+        let card = video_card()
+        let live = live_slot(card)?
+        let assets = Assets { source: video_fixture_clip(temp.path())? }
+        assets.images.insert("preview", std.sys.Fs.read("tests/art/avatar.png")?)
+        let result = provide { ProbeTimeout } { compose(card, assets, false, live)? }
+        let fallback = render(card, assets.images, false, live)?
+        assert result.height == fallback.height/2*2 && !result.data.is_empty()
+    }
+}
+
+test "video: malformed MP4 and exhausted deadline are sanitized and both clean up" {
     provide { std.sys.Host, Draw } {
         if !video_available() { return }
         let temp = std.r#test.TempDir.with_prefix("probe")?

@@ -122,7 +122,8 @@ priv fn clip_aspect(program: str, dir: str, timeout_ms: u64) -> f64
         ],
     }
     let output = std.sys.Process.run(cmd) catch {
-        std.sys.Nonzero { .. } => return 0.0,
+        // Only the probe has a 10 s cap. The encoder checks the shared deadline.
+        std.sys.Nonzero { .. } | std.sys.IoError { kind: .TimedOut, .. } => return 0.0,
         e => fail e,
     }
     display_aspect(output.stdout)
