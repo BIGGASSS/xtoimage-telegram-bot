@@ -113,6 +113,7 @@ static int read_jpeg(Jpeg *j, const Byte *p, size_t n, int w, int h, int cover) 
     jpeg_set_marker_processor(c, JPEG_APP0 + 1, jpeg_app1);
     if (jpeg_read_header(c, TRUE) != JPEG_HEADER_OK || c->data_precision != 8 ||
         (uint64_t)c->image_width * c->image_height > MAX_PIXELS) return 0;
+    if (w == 0) return 1; // Header-only layout query, before any scanline decoding.
     // Reduce at IDCT time. Ask the decoder for the actual size: some JPEGs
     // (e.g. lossless) do not support this optimization and ignore the scale.
     double scale = fit(w, h, cover, c->image_width, c->image_height, j->orient);
@@ -166,6 +167,18 @@ static void premultiply(cairo_surface_t *s) {
     }
 }
 
+static int png_orientation(const Byte *p, size_t n) {
+    for (size_t i = 8; n - i >= 12;) {
+        size_t size = dword(p + i, 0);
+        if (size > n - i - 12 || !memcmp(p + i + 4, "IEND", 4)) break;
+        if (!memcmp(p + i + 4, "eXIf", 4)) {
+            return orientation(p + i + 8, size);
+        }
+        i += 12 + size;
+    }
+    return 1;
+}
+
 static cairo_surface_t *png(const Byte *p, size_t n, int *orient) {
     png_image image = {.version = PNG_IMAGE_VERSION};
     if (!png_image_begin_read_from_memory(&image, p, n)) return NULL;
@@ -177,17 +190,55 @@ static cairo_surface_t *png(const Byte *p, size_t n, int *orient) {
     }
     png_image_free(&image);
     if (!s) return NULL;
-    for (size_t i = 8; n - i >= 12;) {
-        size_t size = dword(p + i, 0);
-        if (size > n - i - 12 || !memcmp(p + i + 4, "IEND", 4)) break;
-        if (!memcmp(p + i + 4, "eXIf", 4)) {
-            *orient = orientation(p + i + 8, size);
-            break;
-        }
-        i += 12 + size;
-    }
+    *orient = png_orientation(p, n);
     premultiply(s);
     return s;
+}
+
+static int webp_orientation(WebPDemuxer *d) {
+    WebPChunkIterator exif;
+    if (WebPDemuxGetChunk(d, "EXIF", 1, &exif)) {
+        int orient = orientation(exif.chunk.bytes, exif.chunk.size);
+        WebPDemuxReleaseChunkIterator(&exif);
+        return orient;
+    }
+    return 1;
+}
+
+// Read dimensions in the same orientation used by xto_picture. Layout must not
+// allocate a pixel surface or decompress frames just to choose the grid height.
+void xto_picture_size(const Byte *p, size_t n, uint64_t *width, uint64_t *height) {
+    *width = *height = 0;
+    if (!p || n < 12 || n > MAX_BYTES) return;
+    uint32_t w, h;
+    int orient = 1;
+    if (!memcmp(p, "\xff\xd8\xff", 3)) {
+        Jpeg j = {.orient = 1};
+        int ok = read_jpeg(&j, p, n, 0, 0, 0);
+        w = j.c.image_width;
+        h = j.c.image_height;
+        orient = j.orient;
+        jpeg_destroy_decompress(&j.c);
+        if (!ok) return;
+    } else if (!png_sig_cmp(p, 0, 8) && n >= 24) {
+        w = dword(p + 16, 0);
+        h = dword(p + 20, 0);
+        orient = png_orientation(p, n);
+    } else if (!memcmp(p, "GIF87a", 6) || !memcmp(p, "GIF89a", 6)) {
+        w = word(p + 6, 1);
+        h = word(p + 8, 1);
+    } else if (!memcmp(p, "RIFF", 4) && !memcmp(p + 8, "WEBP", 4)) {
+        WebPData data = {p, n};
+        WebPDemuxer *d = WebPDemux(&data);
+        if (!d) return;
+        w = WebPDemuxGetI(d, WEBP_FF_CANVAS_WIDTH);
+        h = WebPDemuxGetI(d, WEBP_FF_CANVAS_HEIGHT);
+        orient = webp_orientation(d);
+        WebPDemuxDelete(d);
+    } else return;
+    if (!w || !h || (uint64_t)w * h > MAX_PIXELS) return;
+    *width = orient >= 5 ? h : w;
+    *height = orient >= 5 ? w : h;
 }
 
 static cairo_surface_t *webp(const Byte *p, size_t n, int *orient) {
@@ -195,11 +246,7 @@ static cairo_surface_t *webp(const Byte *p, size_t n, int *orient) {
     WebPDemuxer *d = WebPDemux(&data);
     if (!d) return NULL;
     int w = WebPDemuxGetI(d, WEBP_FF_CANVAS_WIDTH), h = WebPDemuxGetI(d, WEBP_FF_CANVAS_HEIGHT);
-    WebPChunkIterator exif;
-    if (WebPDemuxGetChunk(d, "EXIF", 1, &exif)) {
-        *orient = orientation(exif.chunk.bytes, exif.chunk.size);
-        WebPDemuxReleaseChunkIterator(&exif);
-    }
+    *orient = webp_orientation(d);
     cairo_surface_t *s = NULL;
     WebPIterator f;
     if (WebPDemuxGetFrame(d, 1, &f)) {

@@ -19,6 +19,7 @@ pub extern service Draw {
     priv fn fill(c: Canvas, argb: u32) = "xto_fill"
     priv fn under(c: Canvas, argb: u32) = "xto_under"
     priv fn stroke(c: Canvas, argb: u32, width: f64) = "xto_stroke"
+    priv fn picture_size(data: [u8], mut w: u64, mut h: u64) = "xto_picture_size"
     priv fn picture(c: Canvas, data: [u8], x: u64, y: u64, w: u64, h: u64, cover: i32) -> i32 = "xto_draw_picture"
     priv fn layout(c: Canvas, text: [u8], wrap: u64, size: u64, weight: u64, line: f64, tracking: f64, mut w: u64, mut h: u64) = "xto_layout"
     priv fn paint(c: Canvas, x: u64, y: u64, argb: u32) = "xto_paint_text"
@@ -400,53 +401,6 @@ priv fn footer(s: Sheet, p: Post, top: u64) -> u64 needs { Draw } {
     if x == 60 { y } else { y+31 }
 }
 
-// A dimension hint is only used to make a single landscape attachment fit its
-// natural aspect ratio. Never allocate from a header or trust it to validate a
-// file: the decoder is authoritative and paints into the bounded, clipped cell.
-priv fn picture_size(data: [u8]) -> Extent {
-    let unknown = Extent { w: 0, h: 0 }
-    if data.len < 10 { return unknown }
-    let magic = std.bytes.load_u32_be(data, 0)
-    // PNG IHDR and GIF logical screen descriptor.
-    if magic == 0x89504e47 && data.len >= 24 {
-        return Extent { w: std.bytes.load_u32_be(data, 16).to_u64(), h: std.bytes.load_u32_be(data, 20).to_u64() }
-    }
-    if magic == 0x47494638 {
-        return Extent { w: std.bytes.load_u16_le(data, 6).to_u64(), h: std.bytes.load_u16_le(data, 8).to_u64() }
-    }
-    // WebP extended, lossless and lossy chunks (VP8X, VP8L and VP8 ).
-    if magic == 0x52494646 && data.len >= 30 && std.bytes.load_u32_be(data, 8) == 0x57454250 {
-        match std.bytes.load_u32_be(data, 12) {
-            0x56503858 => return Extent { w: std.bytes.load_u24_le(data, 24).to_u64()+1, h: std.bytes.load_u24_le(data, 27).to_u64()+1 }
-            0x5650384c => {
-                let dims = std.bytes.load_u32_le(data, 21)
-                return Extent { w: (dims & 16383).to_u64()+1, h: ((dims >> 14) & 16383).to_u64()+1 }
-            }
-            0x56503820 => return Extent { w: std.bytes.load_u16_le(data, 26).to_u64() & 16383, h: std.bytes.load_u16_le(data, 28).to_u64() & 16383 }
-            _ => return unknown
-        }
-    }
-    if data[0] == 255 && data[1] == 216 {
-        // Skip JPEG application/quantization tables, stopping at the first SOF.
-        let pos: u64 = 2
-        while pos+9 <= data.len && data[pos] == 255 {
-            let marker = data[pos+1]
-            if marker == 255 {
-                pos += 1
-                continue
-            }
-            if marker == 218 || marker == 217 { break }
-            if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
-                return Extent { w: std.bytes.load_u16_be(data, pos+7).to_u64(), h: std.bytes.load_u16_be(data, pos+5).to_u64() }
-            }
-            let len = std.bytes.load_u16_be(data, pos+2).to_u64()
-            if len < 2 { break }
-            pos += 2 + len
-        }
-    }
-    unknown
-}
-
 priv struct GridStyle {
     x: u64 = 60
     width: u64 = 960
@@ -468,15 +422,17 @@ priv fn grid_style(section: str) -> GridStyle {
     }
 }
 
-priv fn cell_height(style: GridStyle, count: u64, i: u64, images: Map<str, Vec<u8>>, url: str, live: bool) -> u64 {
+priv fn cell_height(style: GridStyle, count: u64, i: u64, images: Map<str, Vec<u8>>, url: str, live: bool) -> u64 needs { Draw } {
     let fallback = if live { style.video } else { style.empty }
     if url.is_empty() { return fallback }
     let .Some(data) = images.get_view(url) else { return fallback }
     if data.is_empty() || data.len() > MAX_PICTURE_BYTES { return fallback }
     if count == 1 {
-        let hint = picture_size(data.view_of())
-        if hint.w == 0 || hint.h == 0 || hint.w * hint.h > 16_000_000 { return fallback }
-        let natural = ((style.width-2) * hint.h + hint.w/2) / hint.w
+        let w: u64 = 0
+        let h: u64 = 0
+        Draw.picture_size(data.view_of(), mut w, mut h)
+        if w == 0 || h == 0 { return fallback }
+        let natural = ((style.width-2) * h + w/2) / w
         return std.num.clamp(natural, 16, style.single)
     }
     if i == 0 && count == 3 { style.wide } else { style.pair }

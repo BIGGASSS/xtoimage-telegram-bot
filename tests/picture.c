@@ -7,6 +7,7 @@
 #include <string.h>
 #include <jpeglib.h>
 
+void xto_picture_size(const unsigned char *, size_t, uint64_t *, uint64_t *);
 int xto_picture(cairo_t *, const unsigned char *, size_t, int, int, int, int, int);
 
 // Synthetic 4x2 red/transparent first frames. GIF and WebP then turn blue;
@@ -52,6 +53,9 @@ static uint32_t pixel(cairo_t *cr, int x, int y) {
 }
 
 static void first_frame(const unsigned char *data, size_t len) {
+    uint64_t w, h;
+    xto_picture_size(data, len, &w, &h);
+    assert(w == 4 && h == 2);
     cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 12, 12);
     cairo_t *cr = cairo_create(s);
     cairo_set_source_rgb(cr, 0, 1, 0);
@@ -101,6 +105,9 @@ static void rotated_jpeg(cairo_t *cr) {
     while (c.next_scanline < c.image_height) jpeg_write_scanlines(&c, rows, 1);
     jpeg_finish_compress(&c);
     jpeg_destroy_compress(&c);
+    uint64_t w, h;
+    xto_picture_size(data, size, &w, &h);
+    assert(w == 64 && h == 128);
     assert(!xto_picture(cr, data, size - 2, 0, 0, 16, 16, 0));
     assert(xto_picture(cr, data, size, 0, 0, 16, 16, 0));
     assert(pixel(cr, 3, 4) == 0 && pixel(cr, 8, 4) == 0xff000000);

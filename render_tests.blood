@@ -201,15 +201,22 @@ test "three attachments span the top row; the lower-right video masks one corner
     }
 }
 
-test "single image hints use bounded PNG GIF WebP and JPEG metadata only" {
-    let png = picture_size(red_picture())
-    assert png.w == 12 && png.h == 6
-    let gif = picture_size(b"GIF89a\x20\x00\x08\x00")
-    assert gif.w == 32 && gif.h == 8
-    let webp = picture_size(b"RIFF....WEBPVP8X........\x0f\x00\x00\x07\x00\x00")
-    assert webp.w == 16 && webp.h == 8
-    let jpeg = picture_size([255, 216, 255, 224, 0, 3, 0, 255, 194, 0, 17, 8, 1, 0, 2, 0])
-    assert jpeg.w == 512 && jpeg.h == 256
-    let broken = picture_size([255, 216, 255, 224, 255, 255, 0, 255, 194, 0, 17, 8, 1, 0, 2, 0])
-    assert broken.w == 0 && broken.h == 0
+test "EXIF orientation 6 uses portrait height for a single landscape-encoded JPEG" {
+    provide { std.sys.Host, Draw } {
+        let pictures: Map<str, Vec<u8>> = Map.new()
+        pictures.insert("portrait", std.sys.Fs.read("tests/fixtures/portrait.jpg")?)
+        let p = Post { id: "1", media: [Media { url: "portrait" }] }
+        let frame = render(Card { post: p }, pictures, false, Slot {})?
+        assert !frame.missing_media
+        assert frame.height == 56 + 84 + 30 + 2 + 640 + 52
+    }
+}
+
+test "broken single JPEG header falls back to placeholder dimensions" {
+    provide { Draw } {
+        let w: u64 = 1
+        let h: u64 = 1
+        Draw.picture_size([255, 216, 255, 224, 255, 255, 0, 255, 194, 0, 17, 8, 1, 0, 2, 0], mut w, mut h)
+        assert w == 0 && h == 0
+    }
 }
