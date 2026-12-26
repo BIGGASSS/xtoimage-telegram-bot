@@ -1,0 +1,577 @@
+namespace xto
+
+// No string or byte slice outlives an FFI call. Only this module can construct
+// a canvas; a single defer frees the context, the layout and the encoder buffer.
+@repr(transparent) @derive(Copy)
+priv struct Canvas { priv raw: u64 }
+
+pub extern service Draw {
+    priv fn open(w: u64, h: u64, fonts: std.ffi.CStr) -> Option<Canvas> = "xto_canvas"
+    priv fn close(c: Canvas) = "xto_canvas_free"
+    priv fn save(c: Canvas) = "xto_save"
+    priv fn restore(c: Canvas) = "xto_restore"
+    priv fn translate(c: Canvas, x: u64, y: u64) = "xto_translate"
+    priv fn lines(c: Canvas, xy: [f64]) = "xto_lines"
+    priv fn curve(c: Canvas, a: f64, b: f64, d: f64, e: f64, x: f64, y: f64) = "xto_curve"
+    priv fn box(c: Canvas, x: u64, y: u64, w: u64, h: u64, r: u64, inset: f64) = "xto_box"
+    priv fn clip(c: Canvas) = "xto_clip"
+    priv fn clear(c: Canvas) = "xto_clear"
+    priv fn fill(c: Canvas, argb: u32) = "xto_fill"
+    priv fn under(c: Canvas, argb: u32) = "xto_under"
+    priv fn stroke(c: Canvas, argb: u32, width: f64) = "xto_stroke"
+    priv fn picture_size(data: [u8], mut w: u64, mut h: u64) = "xto_picture_size"
+    priv fn picture(c: Canvas, data: [u8], x: u64, y: u64, w: u64, h: u64, cover: i32) -> i32 = "xto_draw_picture"
+    priv fn layout(c: Canvas, text: [u8], wrap: u64, size: u64, weight: u64, line: f64, tracking: f64, mut w: u64, mut h: u64) = "xto_layout"
+    priv fn paint(c: Canvas, x: u64, y: u64, argb: u32) = "xto_paint_text"
+    priv fn png(c: Canvas, x: u64, y: u64, w: u64, h: u64, alpha: i32) -> u64 = "xto_png"
+    priv fn copy_png(c: Canvas, mut out: [u8]) = "xto_png_copy"
+}
+
+priv const CARD_WIDTH: u64 = 1080
+priv const MAX_HEIGHT: u64 = 6000
+priv const MAX_PICTURE_BYTES: u64 = 8_000_000
+priv const RENDER_ERROR: str = "This post could not be rendered. Please try another post."
+priv const TOO_TALL: str = "This post is too tall to fit in an image. Please try a shorter post."
+
+@derive(Copy)
+priv struct Palette {
+    paper: u32 = 0xffffffff
+    ink: u32 = 0xff0f1419
+    muted: u32 = 0xff536471
+    line: u32 = 0xffe7ecf0
+    media: u32 = 0xffeff3f4
+}
+
+priv fn palette(dark: bool) -> Palette {
+    if !dark { return Palette {} }
+    Palette {
+        paper: 0xff15202b
+        ink: 0xffe7e9ea
+        muted: 0xff8b98a5
+        line: 0xff2f3d4b
+        media: 0xff1e2c3a
+    }
+}
+
+priv struct Sheet {
+    c: Canvas
+    colors: Palette
+    missing: bool = false
+    slot: Rect = Rect {}
+    grid: Rect = Rect {}
+    radius: u64 = 0
+}
+
+priv fn bounds(x: u64, y: u64, width: u64, height: u64) -> Rect {
+    Rect { x: x, y: y, width: width, height: height }
+}
+
+priv fn path(c: Canvas, r: Rect, radius: u64) needs { Draw } {
+    Draw.box(c, r.x, r.y, r.width, r.height, radius, 0.0)
+}
+
+priv fn fill_box(c: Canvas, r: Rect, radius: u64, color: u32) needs { Draw } {
+    path(c, r, radius)
+    Draw.fill(c, color)
+}
+
+priv fn encoded(c: Canvas, area: Rect, alpha: i32) -> Vec<u8> needs { Draw } fails { UserError } {
+    let n = Draw.png(c, area.x, area.y, area.width, area.height, alpha)
+    if n == 0 { fail UserError { message: RENDER_ERROR } }
+    let out: Vec<u8> = Vec.filled(n, 0)
+    Draw.copy_png(c, mut out.slice_mut(0, n))
+    out
+}
+
+// The grid clip is also the video mask. Cut only the selected cell out of the
+// finished card (including any outside corners), then put black behind the hole.
+priv fn finish(s: Sheet, height: u64, live: Slot) -> Frame needs { Draw } fails { UserError } {
+    if height > MAX_HEIGHT { fail UserError { message: TOO_TALL } }
+    let card = bounds(0, 0, CARD_WIDTH, height)
+    path(s.c, card, 0)
+    Draw.under(s.c, s.colors.paper)
+    let cover: Vec<u8> = []
+    if !live.section.is_empty() {
+        if s.slot.width < 16 || s.slot.height < 16 { fail UserError { message: RENDER_ERROR } }
+        Draw.save(s.c)
+        path(s.c, s.slot, 0)
+        Draw.clip(s.c)
+        path(s.c, s.grid, s.radius)
+        Draw.clear(s.c)
+        Draw.restore(s.c)
+        cover = encoded(s.c, s.slot, 1)?
+        path(s.c, s.slot, 0)
+        Draw.under(s.c, 0xff000000)
+    }
+    Frame {
+        png: encoded(s.c, card, 0)?
+        width: CARD_WIDTH
+        height: height
+        slot: s.slot
+        cover: move cover
+        missing_media: s.missing
+    }
+}
+
+priv fn validate_post(p: Post) fails { UserError } {
+    if p.text.char_count() > 12000 || p.author_name.char_count() > 2048
+        || p.author_handle.char_count() > 2048 || p.created_at.char_count() > 2048 || p.url.char_count() > 2048 {
+        fail UserError { message: "This post is too long to fit in an image. Please try a shorter post." }
+    }
+}
+
+priv fn at_handle(p: Post) -> str {
+    let h = p.author_handle.trim()
+    let i: u64 = 0
+    while i < h.len() && h.byte(i) == '@' { i += 1 }
+    "@${h[i..h.len()]}"
+}
+
+priv fn avatar_initial(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "?" }
+    let end: u64 = 1
+    while !trimmed.is_char_boundary(end) { end += 1 }
+    trimmed[0..end].upper()
+}
+
+priv fn avatar_tone(seed: str) -> u32 {
+    let colors: [u32; 6] = [0xff1d9bf0, 0xff7856ff, 0xff00ba7c, 0xffff7a00, 0xfff91880, 0xff536471]
+    let sum: u64 = 0
+    for i in 0..seed.len() { sum += seed.byte(i).to_u64() }
+    colors[sum % 6]
+}
+
+priv fn grouped_count(value: u64) -> str {
+    let digits = "$value"
+    let out = ""
+    for i in 0..digits.len() {
+        if i != 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i+1])
+    }
+    out
+}
+
+// Accept provider dates (Twitter, RFC 2822, ISO 8601) and leave unknown labels
+// untouched. Convert explicit offsets to UTC before deriving the displayed day.
+priv fn provider_iso(raw: str) -> str {
+    let fields = raw.split(" ").filter { f => !f.is_empty() }
+    if fields.len() != 6 { return raw.clone() }
+    let rfc = fields[0].ends_with(",")
+    let month = if rfc { fields[2] } else { fields[1] }
+    let day = if rfc { fields[1] } else { fields[2] }
+    let year = if rfc { fields[3] } else { fields[5] }
+    let clock = if rfc { fields[4] } else { fields[3] }
+    let zone = if rfc { fields[5] } else { fields[4] }
+    let months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")
+    for i in 0..months.len() {
+        if month == months[i] {
+            let mm = if i < 9 { "0${i+1}" } else { "${i+1}" }
+            let dd = if day.len() == 1 { "0$day" } else { day.clone() }
+            let tz = if zone == "GMT" || zone == "UTC" { "Z" } else { zone.clone() }
+            return "$year-$mm-${dd}T$clock$tz"
+        }
+    }
+    raw.clone()
+}
+
+priv fn card_timestamp(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    if raw.len() == 10 {
+        if (try std.time.parse_date(raw)) is .Ok(date) {
+            return "${raw[8..10]} ${std.time.month_short(date.month)} ${date.year}"
+        }
+    }
+    let iso = if raw.byte(0) >= '0' && raw.byte(0) <= '9' { raw.replace(" ", "T") } else { provider_iso(raw) }
+    if !iso.is_ascii() || iso.len() < 16 { return raw.clone() }
+    let n = iso.len()
+    if iso.byte(n-5) == '+' || iso.byte(n-5) == '-' { iso = "${iso[0..n-2]}:${iso[n-2..n]}" }
+    if iso.len() == 16 || iso.byte(16) != ':' { iso = "${iso[0..16]}:00${iso[16..iso.len()]}" }
+    if iso.len() < 19 { return raw.clone() }
+    let zone = iso.ends_with("Z") || iso[19..iso.len()].contains("+") || iso[19..iso.len()].contains("-")
+    if !zone { iso.push("Z") }
+    let .Ok(t) = try std.time.parse_rfc3339(iso) else { return raw.clone() }
+    let stamp = std.time.format_civil(std.time.utc(t), "%d %b %Y · %H:%M")
+    if zone { stamp.push(" UTC") }
+    stamp
+}
+
+@derive(Copy)
+priv struct CardFont {
+    size: u64
+    line: f64
+    weight: u64 = 400
+    tracking: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Extent { w: u64, h: u64 }
+
+priv fn shape(c: Canvas, value: str, width: u64, font: CardFont) -> Extent needs { Draw } {
+    let w: u64 = 0
+    let h: u64 = 0
+    if value.contains("\0") {
+        Draw.layout(c, value.replace("\0", "�"), width, font.size, font.weight, font.line, font.tracking, mut w, mut h)
+    } else {
+        Draw.layout(c, value, width, font.size, font.weight, font.line, font.tracking, mut w, mut h)
+    }
+    Extent { w: w, h: h }
+}
+
+priv fn paragraph(c: Canvas, value: str, x: u64, y: u64, width: u64, font: CardFont, color: u32) -> u64 needs { Draw } {
+    if value.is_empty() { return y }
+    let size = shape(c, value, width, font)
+    if y + size.h <= MAX_HEIGHT {
+        // Even a single pathological cluster can't overflow the content column.
+        Draw.save(c)
+        Draw.box(c, x-4, y-4, width+8, size.h+8, 0, 0.0)
+        Draw.clip(c)
+        Draw.paint(c, x, y, color)
+        Draw.restore(c)
+    }
+    y + size.h
+}
+
+priv fn center(c: Canvas, value: str, r: Rect, font: CardFont, color: u32) needs { Draw } {
+    let size = shape(c, value, 0, font)
+    let x = r.x + (r.width - std.num.min(size.w, r.width))/2
+    let y = r.y + (r.height - std.num.min(size.h, r.height))/2
+    Draw.paint(c, x, y, color)
+}
+
+priv fn image(c: Canvas, images: Map<str, Vec<u8>>, url: str, r: Rect, radius: u64, cover: i32) -> bool needs { Draw } {
+    if url.is_empty() { return false }
+    let .Some(data) = images.get_view(url) else { return false }
+    if data.is_empty() || data.len() > MAX_PICTURE_BYTES { return false }
+    Draw.save(c)
+    path(c, r, radius)
+    Draw.clip(c)
+    let ok = Draw.picture(c, data.view_of(), r.x, r.y, r.width, r.height, cover)
+    Draw.restore(c)
+    ok == 1
+}
+
+priv fn avatar(s: Sheet, p: Post, images: Map<str, Vec<u8>>, x: u64, y: u64, diameter: u64, size: u64) needs { Draw } {
+    let r = bounds(x, y, diameter, diameter)
+    let radius = diameter/2
+    fill_box(s.c, r, radius, s.colors.media)
+    if !image(s.c, images, p.avatar_url, r, radius, 1) {
+        let tone = if p.author_handle.is_empty() { avatar_tone(p.author_name) } else { avatar_tone(p.author_handle) }
+        fill_box(s.c, r, radius, tone)
+        Draw.save(s.c)
+        path(s.c, r, radius)
+        Draw.clip(s.c)
+        center(s.c, avatar_initial(p.author_name), r, CardFont { size: size, line: diameter.to_f64(), weight: 700 }, 0xffffffff)
+        Draw.restore(s.c)
+    }
+    Draw.box(s.c, x, y, diameter, diameter, radius, 0.5)
+    Draw.stroke(s.c, 0x0a000000, 1.0)
+}
+
+// The small platform mark is geometry, not a font-dependent mathematical glyph.
+priv fn platform(c: Canvas, y: u64, ink: u32) needs { Draw } {
+    Draw.save(c)
+    Draw.translate(c, 991, y + 6)
+    Draw.lines(c, [0.0, 0.0, 8.4, 0.0, 27.0, 28.0, 18.6, 28.0])
+    Draw.lines(c, [3.2, 1.8, 19.5, 26.2, 23.8, 26.2, 7.5, 1.8])
+    Draw.fill(c, ink)
+    Draw.lines(c, [2.0, 28.0, 10.7, 15.9, 11.8, 17.5, 4.2, 28.0])
+    Draw.lines(c, [14.5, 11.0, 22.4, 0.0, 24.6, 0.0, 15.6, 12.6])
+    Draw.fill(c, ink)
+    Draw.restore(c)
+}
+
+priv fn headline(s: Sheet, p: Post, images: Map<str, Vec<u8>>, top: u64) -> u64 needs { Draw } {
+    let name = CardFont { size: 30, line: 37.5, weight: 700, tracking: -0.2 }
+    let user = CardFont { size: 24, line: 32.4 }
+    let handle = at_handle(p)
+    let name_h = if p.author_name.is_empty() { 0 } else { shape(s.c, p.author_name, 791, name).h }
+    let h = name_h + 2 + shape(s.c, handle, 791, user).h
+    let height = std.num.max(84, h)
+    avatar(s, p, images, 60, top + (height-84)/2, 84, 34)
+    let y = paragraph(s.c, p.author_name, 164, top + (height-h)/2, 791, name, s.colors.ink)
+    let _ = paragraph(s.c, handle, 164, y+2, 791, user, s.colors.muted)
+    platform(s.c, top, s.colors.ink)
+    top + height
+}
+
+// Parent and quote use a flex-like row: wrap each metadata item as a unit if
+// possible, then let Pango wrap a very long item within the remaining column.
+priv fn compact_identity(s: Sheet, p: Post, x: u64, y: u64, width: u64, quote: bool) -> u64 needs { Draw } {
+    let name = if quote { CardFont { size: 24, line: 30.0, weight: 700, tracking: -0.2 } }
+        else { CardFont { size: 26, line: 32.5, weight: 700, tracking: -0.2 } }
+    let secondary = if quote { CardFont { size: 22, line: 30.0 } } else { CardFont { size: 23, line: 32.5 } }
+    let stamp = card_timestamp(p.created_at)
+    let parts: Vec<str> = [p.author_name.clone(), at_handle(p), if stamp.is_empty() { "" } else { "·  $stamp" }]
+    let left = x
+    let top = y
+    let bottom = y
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        let font = if i == 0 { name } else { secondary }
+        let size = shape(s.c, parts[i], 0, font)
+        if size.w > width { size = shape(s.c, parts[i], width, font) }
+        if left > x && (left + size.w > x + width || size.h > 34) {
+            left = x
+            top = bottom
+        }
+        let color = if i == 0 { s.colors.ink } else { s.colors.muted }
+        if top + size.h <= MAX_HEIGHT {
+            Draw.save(s.c)
+            Draw.box(s.c, left-3, top-4, x+width-left+6, size.h+8, 0, 0.0)
+            Draw.clip(s.c)
+            Draw.paint(s.c, left, top, color)
+            Draw.restore(s.c)
+        }
+        bottom = std.num.max(bottom, top + size.h)
+        left = if size.h > 34 { x+width } else { left + size.w + 10 }
+    }
+    bottom
+}
+
+@derive(Copy)
+priv enum Engagement { Replies, Reposts, Likes }
+
+priv fn count_label(kind: Engagement, n: u64) -> str {
+    match kind {
+        .Replies => if n == 1 { "reply" } else { "replies" }
+        .Reposts => if n == 1 { "repost" } else { "reposts" }
+        .Likes => if n == 1 { "like" } else { "likes" }
+    }
+}
+
+priv fn count_icon(c: Canvas, x: u64, y: u64, kind: Engagement, muted: u32) needs { Draw } {
+    Draw.save(c)
+    Draw.translate(c, x, y)
+    match kind {
+        .Replies => {
+            Draw.lines(c, [2.0, 4.0, 2.0, 22.0, 6.0, 18.0, 20.0, 18.0, 22.0, 16.0, 22.0, 4.0, 20.0, 2.0, 4.0, 2.0])
+            Draw.lines(c, [4.0, 4.0, 20.0, 4.0, 20.0, 16.0, 5.17, 16.0, 4.0, 17.17])
+            Draw.fill(c, muted)
+        }
+        .Reposts => {
+            Draw.lines(c, [7.0, 7.0, 17.0, 7.0, 17.0, 10.0, 21.0, 6.0, 17.0, 2.0, 17.0, 5.0, 5.0, 5.0, 5.0, 11.0, 7.0, 11.0])
+            Draw.lines(c, [17.0, 17.0, 7.0, 17.0, 7.0, 14.0, 3.0, 18.0, 7.0, 22.0, 7.0, 19.0, 19.0, 19.0, 19.0, 13.0, 17.0, 13.0])
+            Draw.fill(c, muted)
+        }
+        .Likes => {
+            Draw.lines(c, [12.0, 21.35, 10.55, 20.03])
+            Draw.curve(c, 5.4, 15.36, 2.0, 12.28, 2.0, 8.5)
+            Draw.curve(c, 2.0, 5.42, 4.42, 3.0, 7.5, 3.0)
+            Draw.curve(c, 9.24, 3.0, 10.91, 3.81, 12.0, 5.09)
+            Draw.curve(c, 13.09, 3.81, 14.76, 3.0, 16.5, 3.0)
+            Draw.curve(c, 19.58, 3.0, 22.0, 5.42, 22.0, 8.5)
+            Draw.curve(c, 22.0, 12.28, 18.6, 15.36, 12.0, 21.35)
+            Draw.fill(c, 0xfff91880)
+        }
+    }
+    Draw.restore(c)
+}
+
+priv fn footer(s: Sheet, p: Post, top: u64) -> u64 needs { Draw } {
+    let y = top
+    if !p.created_at.is_empty() {
+        y = paragraph(s.c, card_timestamp(p.created_at), 60, y+32, 960, CardFont { size: 22, line: 33.0 }, s.colors.muted)
+    }
+    let number_font = CardFont { size: 22, line: 30.8, weight: 700 }
+    let label_font = CardFont { size: 22, line: 30.8 }
+    let x: u64 = 60
+    for kind in [Engagement.Replies, Engagement.Reposts, Engagement.Likes] {
+        let value = match kind { .Replies => p.replies, .Reposts => p.reposts, .Likes => p.likes }
+        let .Some(n) = value else { continue }
+        if x == 60 {
+            fill_box(s.c, bounds(60, y+22, 960, 1), 0, s.colors.line)
+            y += 45
+        }
+        let digits = grouped_count(n)
+        let noun = count_label(kind, n)
+        let label_width = shape(s.c, noun, 0, label_font).w
+        let number_width = shape(s.c, digits, 0, number_font).w
+        let width = 34 + number_width + 7 + label_width
+        if x+width > 1020 {
+            x = 60
+            y += 45
+        }
+        Draw.paint(s.c, x+34, y, s.colors.ink)
+        let _ = shape(s.c, noun, 0, label_font)
+        Draw.paint(s.c, x+41+number_width, y, s.colors.muted)
+        count_icon(s.c, x, y+3, kind, s.colors.muted)
+        x += width+40
+    }
+    if x == 60 { y } else { y+31 }
+}
+
+priv struct GridStyle {
+    x: u64 = 60
+    width: u64 = 960
+    margin: u64 = 30
+    radius: u64 = 24
+    gap: u64 = 4
+    single: u64 = 640
+    pair: u64 = 340
+    wide: u64 = 380
+    empty: u64 = 240
+    video: u64 = 540
+}
+
+priv fn grid_style(section: str) -> GridStyle {
+    match section {
+        "parent" => GridStyle { x: 144, width: 876, margin: 20, radius: 18, gap: 3, single: 460, pair: 260, wide: 290, empty: 160, video: 320 }
+        "quote" => GridStyle { x: 87, width: 906, margin: 18, radius: 16, gap: 3, single: 420, pair: 240, wide: 270, empty: 150, video: 300 }
+        _ => GridStyle {}
+    }
+}
+
+priv fn cell_height(style: GridStyle, count: u64, i: u64, images: Map<str, Vec<u8>>, url: str, live: bool) -> u64 needs { Draw } {
+    let fallback = if live { style.video } else { style.empty }
+    if url.is_empty() { return fallback }
+    let .Some(data) = images.get_view(url) else { return fallback }
+    if data.is_empty() || data.len() > MAX_PICTURE_BYTES { return fallback }
+    if count == 1 {
+        let w: u64 = 0
+        let h: u64 = 0
+        Draw.picture_size(data.view_of(), mut w, mut h)
+        if w == 0 || h == 0 { return fallback }
+        let natural = ((style.width-2) * h + w/2) / w
+        return std.num.clamp(natural, 16, style.single)
+    }
+    if i == 0 && count == 3 { style.wide } else { style.pair }
+}
+
+priv fn thumbnail_badge(c: Canvas, r: Rect) needs { Draw } {
+    let cx = r.x+r.width/2
+    let cy = r.y+r.height/2
+    fill_box(c, bounds(cx-44, cy-44, 88, 88), 44, 0xb80f1419)
+    Draw.box(c, cx-44, cy-44, 88, 88, 44, 1.5)
+    Draw.stroke(c, 0xe6ffffff, 3.0)
+    Draw.save(c)
+    Draw.translate(c, cx-5, cy-11)
+    Draw.lines(c, [0.0, 0.0, 0.0, 22.0, 17.5, 11.0])
+    Draw.fill(c, 0xffffffff)
+    Draw.restore(c)
+    let label = "Video thumbnail"
+    let font = CardFont { size: 17, line: 22.0, weight: 600, tracking: 0.2 }
+    let size = shape(c, label, 0, font)
+    let y = r.y + r.height - 54
+    fill_box(c, bounds(r.x+18, y, size.w+28, 36), 18, 0xb8000000)
+    Draw.paint(c, r.x+30, y+7, 0xffffffff)
+}
+
+priv fn media_cell(mut s: Sheet, r: Rect, item: Media, images: Map<str, Vec<u8>>, compact: bool) needs { Draw } {
+    Draw.save(s.c)
+    path(s.c, r, 0)
+    Draw.clip(s.c)
+    fill_box(s.c, r, 0, s.colors.media)
+    if image(s.c, images, item.url, r, 0, 0) {
+        if item.video && r.height >= 150 { thumbnail_badge(s.c, r) }
+    } else {
+        s.missing = true
+        let label = if item.video { "Video thumbnail unavailable" } else { "Image unavailable" }
+        let font = CardFont { size: if compact { 18 } else { 21 }, line: 30.0 }
+        center(s.c, label, r, font, s.colors.muted)
+    }
+    Draw.restore(s.c)
+}
+
+priv fn media_grid(mut s: Sheet, p: Post, images: Map<str, Vec<u8>>, section: str, live: Slot, top: u64) -> u64 needs { Draw } fails { UserError } {
+    if p.media.is_empty() { return top }
+    let style = grid_style(section)
+    let count = std.num.min(4, p.media.len())
+    let y = top + style.margin
+    let rows: [u64; 2] = [0, 0]
+    // In a three-cell grid the top image occupies both columns. Each row
+    // shares its tallest cell, so a missing neighbor cannot leave a blank strip.
+    let shift: u64 = if count == 3 { 1 } else { 0 }
+    for i in 0..count {
+        let row = (i+shift)/2
+        let active = live.section == section && live.index == i
+        let h = cell_height(style, count, i, images, p.media[i].url, active)
+        rows[row] = std.num.max(rows[row], h)
+    }
+    let gap = if count > 2 { style.gap } else { 0 }
+    let height = rows[0] + rows[1] + gap
+    if y + height + 2 > MAX_HEIGHT { fail UserError { message: TOO_TALL } }
+    let grid = bounds(style.x+1, y+1, style.width-2, height)
+    fill_box(s.c, bounds(style.x, y, style.width, height+2), style.radius, s.colors.line)
+    Draw.save(s.c)
+    path(s.c, grid, style.radius-1)
+    Draw.clip(s.c)
+    let left = (grid.width-style.gap)/2
+    for i in 0..count {
+        let row = (i+shift)/2
+        let full = count == 1 || (count == 3 && i == 0)
+        let right = !full && (i+shift)%2 == 1
+        let x = if right { grid.x+left+style.gap } else { grid.x }
+        let w = if full { grid.width } else if right { grid.width-left-style.gap } else { left }
+        let cell = bounds(x, grid.y + row*(rows[0]+style.gap), w, rows[row])
+        if live.section == section && live.index == i {
+            s.slot = cell
+            s.grid = grid
+            s.radius = style.radius-1
+        } else {
+            media_cell(mut s, cell, p.media[i], images, section != "post")
+        }
+    }
+    Draw.restore(s.c)
+    y + height + 2
+}
+
+priv fn parent_post(mut s: Sheet, p: Post, images: Map<str, Vec<u8>>, live: Slot, top: u64) -> u64 needs { Draw } fails { UserError } {
+    avatar(s, p, images, 60, top, 64, 26)
+    let y = compact_identity(s, p, 144, top, 876, false)
+    if !p.text.is_empty() {
+        y = paragraph(s.c, p.text, 144, y+8, 876, CardFont { size: 29, line: 41.18 }, s.colors.ink)
+    }
+    y = media_grid(mut s, p, images, "parent", live, y)?
+    let end = std.num.max(y+32, top+96)
+    if end > MAX_HEIGHT { fail UserError { message: TOO_TALL } }
+    fill_box(s.c, bounds(91, top+72, 3, end-top-72), 2, s.colors.line)
+    end+8
+}
+
+priv fn quoted_post(mut s: Sheet, p: Post, images: Map<str, Vec<u8>>, live: Slot, top: u64) -> u64 needs { Draw } fails { UserError } {
+    let edge = top + 30
+    let inner = edge + 25
+    let y = compact_identity(s, p, 133, inner+3, 860, true)
+    y = std.num.max(y, inner+36)
+    avatar(s, p, images, 87, inner+(y-inner-36)/2, 36, 17)
+    if !p.text.is_empty() {
+        y = paragraph(s.c, p.text, 87, y+14, 906, CardFont { size: 27, line: 38.34 }, s.colors.ink)
+    }
+    y = media_grid(mut s, p, images, "quote", live, y)?
+    if y+27 > MAX_HEIGHT { fail UserError { message: TOO_TALL } }
+    Draw.box(s.c, 60, edge, 960, y+27-edge, 24, 0.5)
+    Draw.stroke(s.c, s.colors.line, 1.0)
+    y+27
+}
+
+/// Draw a single offline card. Images are borrowed by URL, never fetched.
+/// A nonempty live section also produces an RGBA PNG over the black video slot.
+pub fn render(card: Card, images: Map<str, Vec<u8>>, dark: bool, live: Slot) -> Frame needs { Draw } fails { UserError } {
+    validate_post(card.post)?
+    let parent = !card.parent.id.is_empty()
+    let quote = !card.quote.id.is_empty()
+    if parent { validate_post(card.parent)? }
+    if quote { validate_post(card.quote)? }
+    let .Some(canvas) = Draw.open(CARD_WIDTH, MAX_HEIGHT, c"Inter,Segoe UI,Helvetica Neue,Noto Sans,Arial,Noto Sans CJK JP,Noto Color Emoji,sans-serif") else {
+        fail UserError { message: RENDER_ERROR }
+    }
+    defer Draw.close(canvas)
+    let s = Sheet { c: canvas, colors: palette(dark) }
+    let y: u64 = 56
+    if parent { y = parent_post(mut s, card.parent, images, live, y)? }
+    y = headline(s, card.post, images, y)
+    if y > MAX_HEIGHT { fail UserError { message: TOO_TALL } }
+    if parent {
+        let reply = "Replying to ${at_handle(card.parent)}"
+        y = paragraph(canvas, reply, 60, y+14, 960, CardFont { size: 23, line: 31.05 }, s.colors.muted)
+    }
+    if !card.post.text.is_empty() {
+        let body = CardFont { size: 34, line: 48.28, tracking: -0.2 }
+        y = paragraph(canvas, card.post.text, 60, y+28, 960, body, s.colors.ink)
+    }
+    if y > MAX_HEIGHT { fail UserError { message: TOO_TALL } }
+    y = media_grid(mut s, card.post, images, "post", live, y)?
+    if quote { y = quoted_post(mut s, card.quote, images, live, y)? }
+    finish(s, footer(s, card.post, y)+52, live)?
+}

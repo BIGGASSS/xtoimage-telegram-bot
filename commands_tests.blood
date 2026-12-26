@@ -1,0 +1,88 @@
+namespace xto
+
+priv const SAMPLE_LINK: str = "https://x.com/jack/status/20"
+
+test "plain links and conversion commands select output and user theme" {
+    let state = State {}
+    let cfg = Config { token: "test:token" }
+    let selected = dispatch(mut state, cfg, 77, true, "/ThEmE@my_bot DaRk", "My_Bot", 0, true)
+    assert selected.reply == "Dark theme selected until the bot restarts."
+    let photo = dispatch(mut state, cfg, 77, true, SAMPLE_LINK, "My_Bot", 0, true)
+    assert photo.id == "20" && photo.mode == "photo" && photo.dark && photo.reply.is_empty()
+    let file = dispatch(mut state, cfg, 78, true, "/file https://twitter.com/a/status/21", "My_Bot", 0, true)
+    assert file.id == "21" && file.mode == "document" && !file.dark
+    let video = dispatch(mut state, cfg, 77, true, "/video@My_Bot $SAMPLE_LINK", "My_Bot", 10_000, true)
+    assert video.id == "20" && video.mode == "video" && video.dark
+}
+
+test "theme needs one valid argument and can override a dark default" {
+    let state = State {}
+    let cfg = Config { token: "test:token", dark: true }
+    for cmd in ["/theme", "/theme light extra", "/theme neon"] {
+        assert dispatch(mut state, cfg, 1, true, cmd, "bot", 0, true).reply == "Choose /theme light or /theme dark."
+    }
+    assert dispatch(mut state, cfg, 1, true, SAMPLE_LINK, "bot", 0, true).dark
+    assert dispatch(mut state, cfg, 1, true, "/theme\nLIGHT", "bot", 1, true).reply.starts_with("Light theme")
+    assert !dispatch(mut state, cfg, 1, true, "/image $SAMPLE_LINK", "bot", 10_000, true).dark
+}
+
+test "private chat restriction takes precedence, id bypasses allowlist only" {
+    let state = State {}
+    let cfg = Config { token: "test:token" }
+    let _ = cfg.allowed.insert(1)
+    for cmd in ["/id", SAMPLE_LINK, "/help"] {
+        let ignored = dispatch(mut state, cfg, 1, false, cmd, "bot", 1, true)
+        assert ignored.mode.is_empty() && ignored.reply.is_empty()
+    }
+    for cmd in ["/theme dark", "/privacy", "/help", SAMPLE_LINK] {
+        let denied = dispatch(mut state, cfg, 77, true, cmd, "bot", 1, true)
+        assert denied.mode.is_empty() && denied.reply.contains("allowlist")
+    }
+    assert dispatch(mut state, cfg, 77, true, "/ID@BoT", "bot", 1, true).reply == "Your Telegram user ID: 77"
+    cfg.private_only = false
+    let elsewhere = dispatch(mut state, cfg, 1, false, "/image@other $SAMPLE_LINK", "bot", 1, true)
+    assert elsewhere.reply.is_empty() && elsewhere.mode.is_empty()
+    assert dispatch(mut state, cfg, 1, false, "/image@bot $SAMPLE_LINK", "bot", 1, true).mode == "photo"
+}
+
+test "validation and unavailable video do not spend cooldown; successful modes share it" {
+    let state = State {}
+    let cfg = Config { token: "test:token" }
+    let invalid = dispatch(mut state, cfg, 1, true, "/video https://127.0.0.1/secret", "bot", 0, false)
+    assert invalid.mode.is_empty() && invalid.reply.starts_with("Send a public X post link")
+    let unavailable = dispatch(mut state, cfg, 1, true, "/video $SAMPLE_LINK", "bot", 0, false)
+    assert unavailable.mode.is_empty() && unavailable.reply.contains("isn’t set up")
+    assert dispatch(mut state, cfg, 1, true, SAMPLE_LINK, "bot", 100, true).mode == "photo"
+    let denied_times: Vec<u64> = [0, 100, 10_099]
+    for now in denied_times {
+        let wait = dispatch(mut state, cfg, 1, true, "/file $SAMPLE_LINK", "bot", now, true)
+        assert wait.mode.is_empty() && wait.reply == "Please wait 10 seconds between images."
+    }
+    assert dispatch(mut state, cfg, 1, true, "/video $SAMPLE_LINK", "bot", 10_100, true).mode == "video"
+}
+
+test "help and privacy identify only the configured provider" {
+    let state = State {}
+    let cfg = Config { token: "test:token" }
+    let help = dispatch(mut state, cfg, 1, true, "/start", "bot", 0, false).reply
+    assert help.starts_with("Send me one public") && help.ends_with("See /privacy for details.")
+    assert help.contains("FxTwitter (third party)") && help.contains("first 60 seconds")
+    for cmd in ["/help", "/unknown"] {
+        assert dispatch(mut state, cfg, 1, true, cmd, "bot", 0, false).reply == help
+    }
+    assert dispatch(mut state, cfg, 1, true, "/privacy", "bot", 0, false).reply.contains("independent third-party service")
+    cfg.bearer = "unused-test-secret"
+    for cmd in ["/help", "/privacy"] {
+        let reply = dispatch(mut state, cfg, 1, true, cmd, "bot", 0, true).reply
+        assert reply.contains("the official X API") && !reply.contains("FxTwitter") && !reply.contains(cfg.bearer)
+    }
+}
+
+test "state retains at most ten thousand entries and evicts the least recently updated" {
+    let entries: Map<u64, bool> = Map.new()
+    for user in 1..=10_000 { remember(mut entries, user, false) }
+    remember(mut entries, 1, true)
+    remember(mut entries, 10_001, false)
+    assert entries.len() == 10_000
+    assert entries.get(1)? && !entries.contains(2) && entries.contains(10_001)
+}

@@ -1,0 +1,54 @@
+namespace xto
+
+test "HTTP header metadata rejects NUL, CR and LF but allows UTF-8" {
+    provide { std.mem.Arena } {
+        let _ = http_header_part("café.png")?
+        assert (try http_header_part("one\rline")).is_err()
+        assert (try http_header_part("one\nline")).is_err()
+        assert (try http_header_part("one\x00line")).is_err()
+    }
+}
+
+// No DNS or listening ports required: libcurl must reject these before connect.
+test "HTTP transport rejects other protocols and invalid headers" {
+    provide { Http } {
+        // With file: enabled even one byte would produce status 2, not 0.
+        let file = request(Request { url: "file:///etc/hosts", limit: 0 })
+        assert file.status == 0
+        assert file.body.is_empty()
+        assert request(Request { url: "http://", json: "{}" }).status == 0
+        assert request(Request { url: "https://", timeout_ms: 0 }).status == 0
+        assert request(Request { url: "https://\x00", bearer: "token" }).status == 0
+        assert request(Request { url: "https://", bearer: "bad\r\nX-Test: yes" }).status == 0
+    }
+}
+
+test "HTTP batches retain slots for failed requests and accept an empty batch" {
+    provide { Http } {
+        assert download_all([]).is_empty()
+        let reqs: Vec<Request> = []
+        for i in 0..12 {
+            reqs.push(Request { url: "file:///dev/null", json: "$i" })
+        }
+        reqs.push(Request { url: "https://\x00" })
+        let results = download_all(reqs)
+        assert results.len() == reqs.len()
+        for result in results {
+            assert result.status == 0
+            assert result.body.is_empty()
+        }
+    }
+}
+
+test "HTTP multipart rejects non-HTTPS and malformed form metadata" {
+    provide { Http } {
+        let req = Request { url: "file:///dev/null" }
+        let fields: Map<str,str> = Map.new()
+        fields.insert("chat_id", "123")
+        fields.insert("caption", "")
+        let data: Vec<u8> = [0, 255, 1]
+        assert upload(req, fields, "photo", "frame.png", data).status == 0
+        assert upload(req, fields, "photo", "bad\nname", data).status == 0
+        assert upload(req, fields, "photo", "empty.png", []).status == 0
+    }
+}

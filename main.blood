@@ -1,0 +1,123 @@
+namespace xto
+
+priv fn add_warnings(mut warnings: Vec<str>, post: Post, prefix: str, playing: bool) {
+    for warning in post.warnings {
+        if playing && warning == STILL_PREVIEWS { continue }
+        let line = "$prefix$warning"
+        if !warnings.contains(line) { warnings.push(move line) }
+    }
+}
+
+priv fn caption(card: Card, missing: bool, clip: Media) -> str {
+    let playing = !clip.video_url.is_empty()
+    let warnings: Vec<str> = []
+    add_warnings(mut warnings, card.post, "", playing)
+    add_warnings(mut warnings, card.parent, "Replied-to post: ", playing)
+    add_warnings(mut warnings, card.quote, "Quoted post: ", playing)
+    if missing { warnings.push("Some media could not be loaded; placeholders are shown.") }
+    if playing && clip.duration > 60.0 { warnings.push("Only the first 60 seconds of the video are shown.") }
+    if playing && video_count(card) > 1 { warnings.push("Only one video or GIF plays; the others are still previews.") }
+    let text = "@${card.post.author_handle}\n${card.post.url}"
+    if !warnings.is_empty() {
+        text.push("\n\n")
+        text.push(std.text.join(warnings, "\n"))
+    }
+    if text.len() > 1000 { return "${text[0..text.floor_char_boundary(997)]}…" }
+    text
+}
+
+priv fn selected(card: Card, live: Slot) -> Media {
+    match live.section {
+        "post" => card.post.media[live.index].clone(),
+        "parent" => card.parent.media[live.index].clone(),
+        "quote" => card.quote.media[live.index].clone(),
+        _ => Media {},
+    }
+}
+
+priv fn convert(cfg: Config, msg: Message, action: Action) -> bool
+    needs { Transport, Draw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UserError } {
+    let video = action.mode == "video"
+    let budget = Budget { video, deadline: now_ms() + if video { 240_000 } else { 90_000 } }
+    let status = indicator(cfg, msg, video)
+    let card = provide { Lookup(action.id, status, budget) } { fetch_post(action.id, cfg.bearer)? }
+    let live = if video { live_slot(card)? } else { Slot {} }
+    let clip = selected(card, live)
+    let assets = load_assets(card, clip, budget)?
+    let frame = render(card, assets.images, action.dark, live)?
+    let theme = if action.dark { "dark" } else { "light" }
+    let name = "x-${card.post.id}-$theme"
+    let item = Delivery {
+        mode: action.mode.clone(), filename: "$name.png", url: card.post.url.clone(),
+        caption: caption(card, frame.missing_media, clip),
+    }
+    if video {
+        let output = compose(frame, assets.source, !clip.animated, cfg.ffmpeg, budget.left(150_000)?)?
+        item.mode = if clip.animated { "animation" } else { "video" }
+        item.filename = "$name.mp4"
+        item.width = output.width
+        item.height = output.height
+        return deliver(cfg, msg, item, output.data, budget)?
+    }
+    if frame.png.len() > 45_000_000 { fail UserError { message: "This image is too large to send safely." } }
+    if frame.png.len() > 9_500_000 { item.mode = "document" }
+    deliver(cfg, msg, item, frame.png, budget)?
+}
+
+pub fn handle(mut state: State, cfg: Config, msg: Message, username: str, has_video: bool)
+    needs { Transport, Draw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let action = dispatch(mut state, cfg, msg.user, msg.private_chat, msg.text, username, now_ms(), has_video)
+    if !action.reply.is_empty() { reply(cfg, msg, action.reply) }
+    if action.mode.is_empty() { return }
+    let sent = convert(cfg, msg, action) catch {
+        e => {
+            reply(cfg, msg, e.message)
+            return
+        }
+    }
+    std.sys.Stdio.eprintln(if sent { "render_delivered" } else { "telegram_delivery_failed" })
+}
+
+priv fn run() needs { Transport, Draw, std.sys.Host } fails { UserError, std.sys.IoError } {
+    let cfg = config()?
+    let stop = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move stop)?
+    let username = startup(cfg)?
+    let has_video = video_available(cfg.ffmpeg)
+    let provider = if cfg.bearer.is_empty() { "fxtwitter" } else { "x_api" }
+    std.sys.Stdio.eprintln("bot_started provider=$provider video=$has_video")
+    let state = State {}
+    let offset: u64 = 0
+    let retry_ms: u64 = 1000
+    while std.sys.Signals.try_recv(stop)?.is_none() {
+        let updates = poll(cfg, offset) catch {
+            UserError { .. } => {
+                std.sys.Stdio.eprintln("telegram_poll_failed")
+                if std.sys.Signals.wait(stop, .Some(retry_ms * 1_000_000))?.is_some() { break }
+                retry_ms = std.num.min(30_000, retry_ms * 2)
+                continue
+            }
+        }
+        retry_ms = 1000
+        for msg in updates.messages {
+            if std.sys.Signals.try_recv(stop)?.is_some() {
+                acknowledge(cfg, offset)
+                return
+            }
+            handle(mut state, cfg, msg, username, has_video)
+            offset = msg.update_id + 1
+        }
+        offset = updates.next
+    }
+    acknowledge(cfg, offset)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Http, Draw, Curl } {
+        run() catch {
+            UserError { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Bot stopped: system error."); return 1 },
+        }
+        0
+    }
+}

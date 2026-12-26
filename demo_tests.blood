@@ -1,0 +1,26 @@
+namespace xto
+
+test "demo cards resolve every image locally and keep distinct context and counts" {
+    let art = provide { std.sys.Host } { demo_images()? }
+    assert art.len() == 4
+    for name in ["image-rich", "text-only", "reply"] {
+        let card = demo_card(name)
+        for post in [card.post, card.quote, card.parent] {
+            if !post.id.is_empty() {
+                assert art.contains(post.avatar_url)
+                for item in post.media {
+                    assert art.contains(item.url)
+                }
+            }
+        }
+    }
+    let rich = demo_card("image-rich")
+    assert rich.quote.id == "2" && rich.parent.id.is_empty()
+    assert rich.post.media.len() == 2 && rich.post.media[1].video
+    let text = demo_card("text-only")
+    assert text.post.media.is_empty() && text.post.reposts.is_none()
+    assert text.post.replies is .Some(0)
+    let reply = demo_card("reply")
+    assert reply.parent.id == "4" && reply.quote.id.is_empty()
+    assert reply.post.media.len() == 1 && !reply.post.media[0].video
+}

@@ -1,0 +1,222 @@
+namespace xto
+
+test "card dates format provider time and preserve unfamiliar dates" {
+    assert card_timestamp("2026-10-02T19:00:00Z") == "02 Oct 2026 · 19:00 UTC"
+    assert card_timestamp("Tue Mar 21 20:50:14 +0000 2006") == "21 Mar 2006 · 20:50 UTC"
+    assert card_timestamp("Fri, 2 Oct 2026 23:00:00 -0300") == "03 Oct 2026 · 02:00 UTC"
+    assert card_timestamp("2026-10-02 19:08") == "02 Oct 2026 · 19:08"
+    assert card_timestamp("2026-10-02") == "02 Oct 2026"
+    assert card_timestamp("yesterday evening") == "yesterday evening"
+    assert card_timestamp("2026-10-02T19:08:") == "2026-10-02T19:08:"
+    assert card_timestamp("2026-10-02T19:08:00.750+02:00") == "02 Oct 2026 · 17:08 UTC"
+    assert card_timestamp("") == ""
+}
+
+test "identity and engagement labels" {
+    assert at_handle(Post { author_handle: "@@bird" }) == "@bird"
+    assert avatar_initial("  élan") == "É"
+    assert avatar_initial("  ") == "?"
+    assert avatar_initial("🌱 garden") == "🌱"
+    assert avatar_tone("demo_notes") == 0xff7856ff
+    assert count_label(.Replies, 1) == "reply"
+    assert count_label(.Reposts, 2) == "reposts"
+    assert count_label(.Likes, 0) == "likes"
+    assert grouped_count(0) == "0"
+    assert grouped_count(1200) == "1,200"
+    assert grouped_count(std.u64.MAX) == "18,446,744,073,709,551,615"
+}
+
+priv fn rendered_post() -> Post {
+    Post {
+        id: "1"
+        author_name: "Studio Notes · demo"
+        author_handle: "demo_notes"
+        text: "Good ideas need a little breathing room.\n\nWrite it down. Take a walk. Come back with fresh eyes.\n\nSmall steps count.\n小さな一歩。 Un paso a la vez. خطوة بخطوة"
+        created_at: "2026-10-02T19:08:00Z"
+        likes: .Some(42)
+        replies: .Some(0)
+    }
+}
+
+priv fn assert_png(data: [u8], w: u64, h: u64) {
+    assert data.len > 32
+    assert std.bytes.load_u64_be(data, 0) == 0x89504e470d0a1a0a
+    assert std.bytes.load_u32_be(data, 16).to_u64() == w
+    assert std.bytes.load_u32_be(data, 20).to_u64() == h
+}
+
+test "plain light and dark PNGs preserve line breaks and Unicode" {
+    provide { Draw } {
+        let card = Card { post: rendered_post() }
+        let light = render(card, Map.new(), false, Slot {})?
+        let dark = render(card, Map.new(), true, Slot {})?
+        assert light.width == 1080 && light.height == dark.height
+        assert light.height >= 640 && light.height < 900
+        assert_png(light.png, 1080, light.height)
+        assert_png(dark.png, 1080, dark.height)
+        assert !light.missing_media && dark.cover.is_empty()
+        assert dark.png != light.png
+        let paper = scanlines(light.png)?
+        let navy = scanlines(dark.png)?
+        let bottom = (dark.height-1) * (1080*3 + 1)
+        let corners: [u64; 4] = [1, 3238, bottom+1, bottom+3238]
+        for i in corners {
+            assert std.bytes.load_u24_be(paper, i) == 0xffffff
+            assert std.bytes.load_u24_be(navy, i) == 0x15202b
+        }
+    }
+}
+
+// Our encoder writes filter type 0, so the uncompressed scanlines can be
+// checked directly (one filter byte followed by the RGB or RGBA pixels).
+priv fn scanlines(data: [u8]) -> Vec<u8> fails { std.compress.deflate.Error } {
+    let stream = std.bytes.Bytes.new()
+    let offset: u64 = 8
+    while offset+12 <= data.len {
+        let n = std.bytes.load_u32_be(data, offset).to_u64()
+        if std.bytes.load_u32_be(data, offset+4) == 0x49444154 {
+            stream.push_bytes(data[offset+8..offset+8+n])
+        }
+        offset += n+12
+    }
+    std.compress.deflate.inflate_zlib(stream.view_of(), std.compress.deflate.Options { max_out: 26000000 })?
+}
+
+priv fn red_picture() -> Vec<u8> {
+    std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAwAAAAGCAIAAAB4jOjWAAAAE0lEQVQI12P8z0AYMBGhZlAqAgDiNQELkmxaPgAAAABJRU5ErkJggg==", .Standard) ?? []
+}
+
+test "actual image bytes: avatar crop, single aspect, static badge and four aligned cells" {
+    provide { Draw } {
+        let pictures: Map<str, Vec<u8>> = Map.new()
+        pictures.insert("red", red_picture())
+        let still = Media { url: "red" }
+        let motion = Media { url: "red", video: true }
+        let p = Post { id: "1", avatar_url: "red", media: [still.clone()] }
+        let one = render(Card { post: p.clone() }, pictures, false, Slot {})?
+        assert !one.missing_media
+        assert one.height == 56 + 84 + 30 + 2 + 479 + 52
+        let rows = scanlines(one.png)?
+        assert std.bytes.load_u24_be(rows, 98*3241+102*3+1) == 0xff0000
+        assert std.bytes.load_u24_be(rows, 380*3241+540*3+1) == 0xff0000
+        p.media = [still.clone(), motion, still.clone(), still, Media { url: "absent" }]
+        let many = render(Card { post: p.clone() }, pictures, false, Slot {})?
+        assert !many.missing_media
+        assert many.height == 56 + 84 + 30 + 2 + 340*2 + 4 + 52
+        p.media[1].video = false
+        let photos = render(Card { post: p }, pictures, false, Slot {})?
+        assert many.png != photos.png
+    }
+}
+
+test "thread and quote add content; hostile strings are text and missing images are local placeholders" {
+    provide { Draw } {
+        let attack = "<img src=\"http://127.0.0.1/\" onerror=\"alert(0)\">"
+        let p = Post { id: "1", author_name: attack.clone(), avatar_url: "broken", text: "a\0b 🌱", created_at: attack.clone() }
+        let assets: Map<str, Vec<u8>> = Map.new()
+        assets.insert("broken", [123, 34, 32])
+        let plain = render(Card { post: p.clone() }, assets, false, Slot {})?
+        assert !plain.missing_media
+        let quoted = Post { id: "2", author_name: "Quoted name", text: "https://example.org/?q=x&n=1" }
+        let q = render(Card { post: p.clone(), quote: quoted.clone() }, assets, false, Slot {})?
+        assert q.height > plain.height
+        let parent = Post {
+            id: "3", author_name: "親", author_handle: "parent", text: attack
+            media: [Media { url: "broken" }, Media { url: "file:///etc/passwd", video: true }]
+        }
+        let threaded = render(Card { post: p, parent: parent, quote: quoted }, assets, true, Slot {})?
+        assert threaded.height > q.height
+        assert threaded.missing_media
+    }
+}
+
+test "live video: black slot, transparent PNG center and only the grid's outside corners masked" {
+    provide { Draw } {
+        let pictures: Map<str, Vec<u8>> = Map.new()
+        pictures.insert("red", red_picture())
+        let p = Post { media: [Media { url: "red" }, Media { url: "red", video: true }] }
+        let f = render(Card { post: p }, pictures, false, Slot { section: "post", index: 1 })?
+        let r = f.slot
+        assert r.x == 542 && r.width == 477 && r.height == 340
+        assert_png(f.cover, r.width, r.height)
+        assert f.cover[25] == 6
+        let card = scanlines(f.png)?
+        assert std.bytes.load_u24_be(card, (r.y+170)*3241+1+(r.x+230)*3) == 0
+        let mask = scanlines(f.cover)?
+        assert mask[4] == 0
+        assert mask[r.width*4] == 255
+        assert mask[(r.width*4+1)*170 + 4*230] == 0
+        assert mask[mask.len()-1] == 255
+    }
+}
+
+test "previewless video has a full-size region in all three sections" {
+    provide { Draw } {
+        let p = Post { id: "1", media: [Media { video: true }] }
+        for section in ["post", "parent", "quote"] {
+            let card = if section == "post" { Card { post: p.clone() } }
+                else if section == "quote" { Card { post: Post {}, quote: p.clone() } }
+                else { Card { post: Post {}, parent: p.clone() } }
+            let frame = render(card, Map.new(), true, Slot { section: section.clone() })?
+            let expected = match section { "post" => 540, "parent" => 320, _ => 300 }
+            assert frame.slot.height == expected
+            assert frame.slot.width > 800
+            assert frame.slot.y+expected < frame.height
+            assert_png(frame.cover, frame.slot.width, frame.slot.height)
+        }
+    }
+}
+
+test "reject overlong metadata and post bodies, excessive height and absent live slots" {
+    provide { Draw } {
+        validate_post(Post { text: "猫".repeat(12000) })?
+        let long = Post { id: "1", text: "猫".repeat(12001) }
+        let bad = Card { post: Post {}, parent: long }
+        let .Err(e) = try render(bad, Map.new(), false, Slot {}) else { assert false; return }
+        assert e.message.contains("too long")
+        let huge = Card { post: Post { author_handle: "x".repeat(2049) } }
+        assert (try render(huge, Map.new(), false, Slot {})).is_err()
+        let tall = Card { post: Post { text: "A short line\n".repeat(240) } }
+        let .Err(t) = try render(tall, Map.new(), false, Slot {}) else { assert false; return }
+        assert t.message.contains("too tall")
+        let empty = Card { post: Post {} }
+        assert (try render(empty, Map.new(), false, Slot { section: "quote" })).is_err()
+    }
+}
+
+test "three attachments span the top row; the lower-right video masks one corner" {
+    provide { Draw } {
+        let assets: Map<str, Vec<u8>> = Map.new()
+        assets.insert("red", red_picture())
+        let p = Post { media: [Media { url: "red" }, Media {}, Media { url: "red", video: true }] }
+        let frame = render(Card { post: p }, assets, true, Slot { section: "post", index: 2 })?
+        assert frame.missing_media
+        let r = frame.slot
+        assert r.y == 56 + 84 + 30 + 1 + 380 + 4
+        assert r.x == 542 && r.width == 477 && r.height == 340
+        let mask = scanlines(frame.cover)?
+        assert mask[4] == 0 && mask[r.width*4] == 0
+        assert mask[mask.len()-1] == 255
+        assert mask[mask.len()-r.width*4+3] == 0
+    }
+}
+
+test "EXIF orientation 6 uses portrait height for a single landscape-encoded JPEG" {
+    provide { std.sys.Host, Draw } {
+        let pictures: Map<str, Vec<u8>> = Map.new()
+        pictures.insert("portrait", std.sys.Fs.read("tests/fixtures/portrait.jpg")?)
+        let p = Post { id: "1", media: [Media { url: "portrait" }] }
+        let frame = render(Card { post: p }, pictures, false, Slot {})?
+        assert !frame.missing_media
+        assert frame.height == 56 + 84 + 30 + 2 + 640 + 52
+    }
+}
+
+test "broken single JPEG header falls back to placeholder dimensions" {
+    provide { Draw } {
+        let w: u64 = 1
+        let h: u64 = 1
+        Draw.picture_size([255, 216, 255, 224, 255, 255, 0, 255, 194, 0, 17, 8, 1, 0, 2, 0], mut w, mut h)
+        assert w == 0 && h == 0
+    }
+}

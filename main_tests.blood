@@ -1,0 +1,162 @@
+namespace xto
+
+priv fn response_json(body: str, status: u64 = 200) -> Response {
+    Response { status, body: std.bytes.of_str(body) }
+}
+
+priv const TEST_UPDATES: str = """
+    {"ok":true,"result":[
+      {"update_id":11,"message":{"from":{"id":77,"is_bot":false},"chat":{"id":-9876543210,"type":"supergroup"},"message_thread_id":7,"message_id":8,"text":"/theme@ExampleBot dark"}},
+      {"update_id":12,"message":{"from":{"id":77,"is_bot":false},"chat":{"id":-9876543210,"type":"supergroup"},"is_topic_message":true,"message_thread_id":7,"message_id":9,"text":"https://twitter.com/i/status/20"}},
+      {"update_id":13,"message":{"from":{"id":123,"is_bot":true},"chat":{"id":123,"type":"private"},"message_id":10,"text":"/id"}},
+      {"update_id":14,"edited_message":{}}
+    ]}
+    """
+
+priv layer Offline(webhook: bool, clip: Vec<u8>, kind: str): Transport needs { std.sys.Env.TestControl } {
+    fn call(req: Request) -> Response {
+        assert req.url.starts_with("https://api.telegram.org/bot123:test/")
+        assert (try std.json.Doc.parse(req.json)).is_ok()
+        if req.url.ends_with("/getMe") { return response_json(r#"{"ok":true,"result":{"username":"ExampleBot"}}"#) }
+        if req.url.ends_with("/getWebhookInfo") {
+            if webhook { return response_json(r#"{"ok":true,"result":{"url":"https://secret.invalid"}}"#) }
+            return response_json(r#"{"ok":true,"result":{"url":""}}"#)
+        }
+        assert !webhook
+        if req.url.ends_with("/getUpdates") {
+            if req.json.contains("\"timeout\":0") {
+                std.sys.Env.TestControl.set("ack", req.json)
+            } else {
+                assert req.json.contains("\"offset\":11") && req.timeout_ms > 30_000
+            }
+            return response_json(TEST_UPDATES)
+        }
+        if req.url.ends_with("/setMyCommands") {
+            assert req.json.contains("privacy") && req.json.contains("video")
+        } else {
+            assert req.url.ends_with("/sendMessage")
+            std.sys.Env.TestControl.set("reply", req.json)
+        }
+        response_json(r#"{"ok":true,"result":true}"#)
+    }
+
+    fn batch(reqs: Vec<Request>) -> Vec<Response> {
+        if reqs[0].url == "https://api.fxtwitter.com/2/status/20" {
+            assert reqs.len() == 2 && reqs[0].limit == 2_000_000
+            assert reqs[1].url.ends_with("/sendChatAction")
+            assert reqs[1].json.contains(if kind == "photo" { "upload_photo" } else { "upload_video" })
+            let data = r#"{"code":200,"status":{"type":"status","id":"20","text":"Hello!","author":{"name":"Jack","screen_name":"jack","avatar_url":"https://pbs.twimg.com/p"},"media":{"all":[{"type":"KIND","url":"https://pbs.twimg.com/p","thumbnail_url":"https://pbs.twimg.com/p","duration":90,"variants":[{"content_type":"video/mp4","url":"https://video.twimg.com/v.mp4"}]}]}}}"#
+            return [response_json(data.replace("KIND", if kind == "invalid" { "video" } else { kind })), response_json("{}")]
+        }
+        let i: u64 = if kind == "photo" { 0 } else { 1 }
+        assert reqs.len() == i + 1
+        assert reqs[i].url == "https://pbs.twimg.com/p" && reqs[i].limit == 8_000_000
+        let results: Vec<Response> = []
+        if i == 1 {
+            assert reqs[0].url == "https://video.twimg.com/v.mp4" && reqs[0].limit == 40_000_000
+            results.push(Response { status: 200, body: clip.clone() })
+        }
+        results.push(response_json("", 404))
+        results
+    }
+
+    fn send(req: Request, fields: Map<str, str>, field: str, filename: str, data: Vec<u8>) -> Response {
+        assert fields.lookup("chat_id") == .Some("-9876543210")
+        assert fields.lookup("message_thread_id") == .Some("7")
+        assert (fields.get("reply_parameters") ?? "").contains("\"message_id\":9")
+        let caption = fields.get("caption") ?? ""
+        assert caption.starts_with("@jack\nhttps://x.com/jack/status/20")
+        assert (try std.json.Doc.parse(fields.get("reply_markup") ?? "")).is_ok()
+        std.sys.Env.TestControl.set(field, filename)
+        if kind == "photo" {
+            assert data.len() > 1000 && std.bytes.load_u32_be(data, 0) == 0x89504e47
+            assert caption.contains("placeholders")
+            if field == "photo" {
+                assert req.url.ends_with("/sendPhoto")
+                return response_json(r#"{"ok":false,"description":"Bad Request: PHOTO_INVALID_DIMENSIONS"}"#, 400)
+            }
+            assert field == "document" && req.url.ends_with("/sendDocument")
+        } else {
+            assert data.len() > 1000 && std.bytes.load_u32_be(data, 4) == 0x66747970
+            assert fields.lookup("width") == .Some("1080") && fields.contains("height")
+            assert caption.contains("first 60") && !caption.contains("still previews")
+            if kind == "gif" {
+                assert req.url.ends_with("/sendAnimation") && !fields.contains("supports_streaming")
+            } else {
+                assert req.url.ends_with("/sendVideo") && fields.lookup("supports_streaming") == .Some("true")
+            }
+        }
+        response_json(r#"{"ok":true,"result":{}}"#)
+    }
+}
+
+test "bot: refuse existing webhook without deleting it or exposing it" {
+    provide { std.sys.Env.Test, Offline(true, [], "photo") } {
+        let .Err(e) = try startup(Config { token: "123:test" }) else { assert false; return }
+        assert e.message.contains("existing webhook") && !e.message.contains("secret")
+    }
+}
+
+test "bot: startup to update filtering, group topic, theme, photo fallback and cooldown" {
+    provide { std.sys.Host, Draw } {
+        provide { std.sys.Env.Test, Offline(false, [], "photo") } {
+            let state = State {}
+            let cfg = Config { token: "123:test", private_only: false }
+            let username = startup(cfg)?
+            let updates = poll(cfg, 11)?
+            assert updates.next == 15 && updates.messages.len() == 2
+            assert updates.messages[0].thread == 0 && updates.messages[1].thread == 7
+            for msg in updates.messages { handle(mut state, cfg, msg, username, false) }
+            assert (std.sys.Env.var("reply") ?? "").contains("Dark theme selected")
+            assert std.sys.Env.var("photo") == .Some("x-20-dark.png")
+            assert std.sys.Env.var("document") == .Some("x-20-dark.png")
+            handle(mut state, cfg, updates.messages[1], username, false)
+            assert (std.sys.Env.var("reply") ?? "").contains("Please wait")
+            acknowledge(cfg, updates.messages[1].update_id + 1)
+            assert (std.sys.Env.var("ack") ?? "").contains("\"offset\":13")
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "bot: MP4 validation, real rounded card composition and Telegram video vs animation" {
+    provide { std.sys.Host, Draw } {
+        let program = std.sys.which("ffmpeg", .BinaryOnly)
+        assert program.is_some() == video_available()
+        let .Some(ffmpeg) = program else { return }
+        let temp = std.r#test.TempDir.with_prefix("e2e")?
+        defer std.r#test.TempDir.close(move temp)?
+        let source = video_fixture_clip(temp.path())?
+        assert source.len() > 12
+        let cfg = Config { token: "123:test", private_only: false, ffmpeg }
+        let invalid = std.bytes.of_str("not an mp4 file")
+        for kind in ["video", "gif", "invalid"] {
+            let clip = if kind == "invalid" { invalid } else { source }
+            provide { std.sys.Env.Test, Offline(false, clip, kind) } {
+                let updates = poll(cfg, 11)?
+                let msg = updates.messages[1].clone()
+                msg.text = "/video ${msg.text}"
+                let state = State {}
+                handle(mut state, cfg, msg, "ExampleBot", true)
+                if kind == "invalid" {
+                    assert (std.sys.Env.var("reply") ?? "").contains("could not be downloaded")
+                } else {
+                    let field = if kind == "gif" { "animation" } else { "video" }
+                    assert std.sys.Env.var(field) == .Some("x-20-light.mp4")
+                }
+            }
+        }
+    }
+}
+
+test "bot: caption warnings are scoped, deduplicated and bounded" {
+    let clip = Media { video: true, video_url: "v" }
+    let p = Post { id: "20", warnings: [STILL_PREVIEWS, "warning", "warning"], media: [clip.clone()] }
+    let card = Card { post: p.clone(), quote: p.clone(), parent: p }
+    let text = caption(card, false, clip)
+    assert text.contains("Quoted post: warning") && text.contains("Replied-to post: warning")
+    assert text.contains("Only one video") && !text.contains(STILL_PREVIEWS)
+    assert !text.contains("warning\nwarning")
+    card.post.warnings.push(std.text.repeat("🌱", 1000))
+    assert caption(card, false, clip).len() <= 1000
+}

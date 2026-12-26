@@ -1,0 +1,484 @@
+namespace xto
+
+/// Return a UTF-8 JSON body, or a safe user-facing transport/HTTP error.
+/// The bearer token is raw; an empty token means an unauthenticated FxEmbed request.
+pub service ProviderApi {
+    fn get(url: str, bearer: str) -> str fails { UserError }
+}
+
+pub const STILL_PREVIEWS: str = "Videos and animated GIFs are shown as still previews."
+
+priv const MALFORMED: str = "The post service returned an incomplete or invalid response. Please try again later."
+priv const UNREADABLE: str = "The post provider returned an unreadable response."
+priv const UNAVAILABLE: str = "This post is unavailable, deleted, or private. Only public posts are supported."
+priv const INVALID_ID: str = "Please send a valid public X post link."
+priv const QUOTE_UNAVAILABLE: str = "The quoted post is unavailable or could not be safely rendered."
+priv const PARENT_UNAVAILABLE: str = "The post this replies to is unavailable or could not be safely rendered."
+priv const NESTED_QUOTE: str = "A further nested quoted post is not shown."
+priv const CONVERSATION: str = "This is a single-post image; the surrounding conversation is not shown."
+priv const POLL: str = "This post contains a poll; poll choices and results are not shown."
+priv const ARTICLE: str = "This post links to an article; the full article is not shown."
+
+priv fn malformed_response() -> UserError { UserError { message: MALFORMED } }
+
+// A borrowed field in one fully validated response. Keep missing distinct from null:
+// current field names take precedence over legacy names even when explicitly null.
+@derive(Copy)
+priv struct ApiValue {
+    priv node: std.json.DocNode
+    priv missing: bool = false
+}
+
+priv fn ApiValue.get(v: ApiValue, key: str) -> ApiValue from { v } {
+    if !v.missing && v.node.get(key) is .Some(node) { return ApiValue { node } }
+    ApiValue { node: v.node, missing: true }
+}
+
+priv fn ApiValue.or_missing(v: ApiValue, other: ApiValue) -> ApiValue from { v, other } {
+    if v.missing { other } else { v }
+}
+
+priv fn ApiValue.present(v: ApiValue) -> bool {
+    !v.missing && !v.node.is_null()
+}
+
+priv fn ApiValue.truthy(v: ApiValue) -> bool {
+    if v.missing { return false }
+    let n = v.node
+    match n.kind() {
+        .Null => false,
+        .Bool => n.as_bool() ?? false,
+        .Number => (n.as_f64() ?? 1.0) != 0.0,
+        .Array | .Object | .Str => n.len() != 0,
+    }
+}
+
+priv fn ApiValue.is_object(v: ApiValue) -> bool {
+    !v.missing && v.node.is_object()
+}
+
+priv fn ApiValue.object(v: ApiValue) -> ApiValue from { v } fails { UserError } {
+    if !v.is_object() { fail malformed_response() }
+    v
+}
+
+priv fn ApiValue.optional_object(v: ApiValue) -> ApiValue from { v } fails { UserError } {
+    if v.present() { v.object()? } else { v }
+}
+
+priv fn ApiValue.elements(v: ApiValue) -> std.json.DocElems fails { UserError } {
+    if !v.node.is_array() || v.node.len() > 128 { fail malformed_response() }
+    v.node.elems()
+}
+
+priv fn ApiValue.list(v: ApiValue) -> Vec<ApiValue> from { v } fails { UserError } {
+    let result: Vec<ApiValue> = []
+    if !v.present() { return result }
+    let it = v.elements()?
+    while it.next(v.node) is .Some(node) { result.push(ApiValue { node }) }
+    result
+}
+
+priv fn ApiValue.string_or_empty(v: ApiValue) -> str {
+    if v.missing { return "" }
+    v.node.as_str() ?? ""
+}
+
+priv fn ApiValue.text(v: ApiValue, limit: u64, required: bool) -> str fails { UserError } {
+    if !v.present() {
+        if required { fail malformed_response() }
+        return ""
+    }
+    let value = v.node.as_str() ?? fail malformed_response()
+    if required {
+        let blank = for c in value.chars() {
+            if !std.text.is_whitespace(c) && !(c >= 28 && c <= 31) { break false }
+        } else { true }
+        if blank { fail malformed_response() }
+    }
+    if value.char_count() > limit {
+        fail UserError { message: "This post exceeds the supported text or metadata size; it was not truncated." }
+    }
+    value
+}
+
+priv fn ApiValue.count(v: ApiValue) -> Option<u64> fails { UserError } {
+    if !v.present() { return .None }
+    let count = v.node.as_i64() ?? fail malformed_response()
+    if count < 0 { fail malformed_response() }
+    .Some(count.to_u64())
+}
+
+priv fn check_post_id(id: str) fails { UserError } {
+    if id.is_empty() || id.len() > 20 || id.starts_with("0") { fail UserError { message: INVALID_ID } }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_digit(id.byte(i)) { fail UserError { message: INVALID_ID } }
+    }
+}
+
+priv fn post_identity(data: ApiValue, author: ApiValue) -> Post fails { UserError } {
+    let id = data.get("id").string_or_empty()
+    check_post_id(id)?
+    let flag = author.get("protected")
+    if !flag.missing {
+        let protected = flag.node.as_bool() ?? fail malformed_response()
+        if protected { fail UserError { message: UNAVAILABLE } }
+    }
+    if data.get("withheld").truthy() { fail UserError { message: UNAVAILABLE } }
+    let handle = author.get("screen_name").or_missing(author.get("username")).text(15, true)?
+    for i in 0..handle.len() {
+        let b = handle.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { fail malformed_response() }
+    }
+    Post {
+        url: "https://x.com/$handle/status/$id",
+        id,
+        author_handle: handle,
+        author_name: author.get("name").text(256, true)?,
+    }
+}
+
+priv fn Post.provider_warning(mut post: Post, message: str) {
+    if !post.warnings.contains(message) { post.warnings.push(message.clone()) }
+}
+
+priv fn Post.read_avatar(mut post: Post, value: ApiValue) fails { UserError } {
+    post.avatar_url = value.image_url()?
+    if post.avatar_url.is_empty() { post.provider_warning("The author's profile picture is unavailable.") }
+}
+
+// Match the whole authority, not a prefix: no credentials, subdomains, or
+// nonstandard ports. Only images may explicitly specify HTTPS port 443.
+priv fn allowed_cdn(url: str, video: bool) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    let prefix = if video { "https://video.twimg.com" } else { "https://pbs.twimg.com" }
+    if !lower.starts_with(prefix) { return false }
+    let path_end = lower.len()
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if b < 32 || (video && (b == ' ' || b == '\\')) { return false }
+        if b == '#' && i + 1 < lower.len() { return false }
+        if (b == '?' || b == '#') && i < path_end { path_end = i }
+    }
+    let path_start = prefix.len()
+    if path_start < path_end && lower.byte(path_start) == ':' {
+        path_start += 1
+        let start = path_start
+        while path_start < path_end && std.text.is_ascii_digit(lower.byte(path_start)) { path_start += 1 }
+        if path_start != start && (video || (std.num.parse_u64(lower[start..path_start]) ?? 0) != 443) {
+            return false
+        }
+    }
+    if path_start < path_end && lower.byte(path_start) != '/' { return false }
+    !video || lower[path_start..path_end].ends_with(".mp4")
+}
+
+priv fn ApiValue.image_url(v: ApiValue) -> str fails { UserError } {
+    let url = v.text(2048, false)?
+    if allowed_cdn(url, false) { url } else { "" }
+}
+
+priv fn ApiValue.video_url(v: ApiValue) -> str {
+    let url = v.string_or_empty()
+    if url.char_count() <= 2048 && allowed_cdn(url, true) { url } else { "" }
+}
+
+priv struct VideoChoice {
+    priv url: str = ""
+    priv rate: u64 = 0
+    priv fits: bool = false
+}
+
+// Prefer the highest (bitrate, URL) that fits both caps. If none fits, choose
+// the lowest pair and leave the actual byte limit to the downloader.
+priv fn VideoChoice.consider(mut choice: VideoChoice, move url: str, rate: u64, duration: f64) {
+    let fits = rate <= 2_500_000 && rate.to_f64() * duration / 8.0 <= 40_000_000.0
+    if !choice.url.is_empty() {
+        if choice.fits && !fits { return }
+        if choice.fits == fits {
+            let greater = rate > choice.rate || (rate == choice.rate && std.text.cmp(url, choice.url) is .Greater)
+            if fits != greater { return }
+        }
+    }
+    choice.url = url
+    choice.rate = rate
+    choice.fits = fits
+}
+
+// Video metadata is optional and frequently incomplete; unlike the post and
+// attachment shapes, malformed formats or variants should just be skipped.
+priv fn VideoChoice.scan(mut choice: VideoChoice, entries: ApiValue, formats: bool, official: bool, duration: f64) {
+    if !entries.present() || !entries.node.is_array() { return }
+    let it = entries.node.elems()
+    for _ in 0..64 {
+        let .Some(node) = it.next(entries.node) else { break }
+        if !node.is_object() { continue }
+        let entry = ApiValue { node }
+        if formats {
+            let container = entry.get("container")
+            let codec = entry.get("codec")
+            if container.present() && container.string_or_empty() != "mp4" { continue }
+            if codec.present() && codec.string_or_empty() != "h264" { continue }
+        } else if entry.get("content_type").string_or_empty() != "video/mp4" {
+            continue
+        }
+        let url = entry.get("url").video_url()
+        if url.is_empty() { continue }
+        let bitrate = entry.get(if official && !formats { "bit_rate" } else { "bitrate" })
+        let rate = if bitrate.present() { bitrate.node.as_u64() ?? 0 } else { 0 }
+        choice.consider(move url, if rate <= 1_000_000_000 { rate } else { 0 }, duration)
+    }
+}
+
+priv fn Media.read_video(mut clip: Media, item: ApiValue, official: bool) {
+    let raw = item.get(if official { "duration_ms" } else { "duration" })
+    let duration = if raw.present() { raw.node.as_f64() ?? 0.0 } else { 0.0 }
+    if duration > 0.0 && duration < 100_000_000.0 {
+        clip.duration = if official { duration / 1000.0 } else { duration }
+    }
+    let choice = VideoChoice {}
+    choice.scan(item.get("formats"), true, official, clip.duration)
+    choice.scan(item.get("variants"), false, official, clip.duration)
+    if choice.url.is_empty() && !official { choice.url = item.get("url").video_url() }
+    clip.video_url = choice.url
+}
+
+priv fn Post.read_media(mut post: Post, items: Vec<ApiValue>, official: bool) fails { UserError } {
+    if items.len() > 4 { post.provider_warning("Only the first four media attachments are shown.") }
+    for i in 0..std.num.min(items.len(), 4) {
+        let item = items[i].object()?
+        let kind = item.get("type").string_or_empty()
+        let alt_text = item.get(if official { "alt_text" } else { "altText" }).text(2048, false)?
+        if kind == "photo" {
+            let url = item.get("url").image_url()?
+            if url.is_empty() { post.provider_warning("A photo attachment could not be safely loaded.") }
+            else { post.media.push(Media { url, alt_text }) }
+        } else if kind == "video" || kind == "gif" || kind == "animated_gif" {
+            let url = item.get(if official { "preview_image_url" } else { "thumbnail_url" }).image_url()?
+            let clip = Media { url, video: true, animated: kind != "video", alt_text }
+            clip.read_video(item, official)
+            if clip.url.is_empty() { post.provider_warning("A video attachment has no usable still preview.") }
+            if !clip.url.is_empty() || !clip.video_url.is_empty() {
+                post.media.push(move clip)
+                post.provider_warning(STILL_PREVIEWS)
+            }
+        } else {
+            post.provider_warning("An unsupported media attachment is not shown.")
+        }
+    }
+}
+
+priv fn provider_document(body: str) -> std.json.Doc from { body } fails { UserError } {
+    if body.len() > 2_000_000 {
+        fail UserError { message: "The post or its media is too large to process safely." }
+    }
+    let doc = std.json.Doc.parse(body) ?? fail UserError { message: UNREADABLE }
+    if !doc.root().is_object() { fail UserError { message: UNREADABLE } }
+    doc
+}
+
+priv fn Post.as_parent(mut post: Post) {
+    for warning in mut post.warnings {
+        if warning == CONVERSATION { warning = "Earlier posts in this conversation are not shown." }
+        else if warning == NESTED_QUOTE { warning = "Its quoted post is not shown." }
+    }
+}
+
+priv fn fx_post(data: ApiValue, allow_quote: bool) -> Card fails { UserError } {
+    let kind = data.get("type").string_or_empty()
+    if kind == "tombstone" { fail UserError { message: UNAVAILABLE } }
+    if kind != "status" { fail malformed_response() }
+    let author = data.get("author").object()?
+    let post = post_identity(data, author)?
+    // Prefer even an empty display text: raw_text often contains hidden links.
+    let raw = data.get("raw_text").optional_object()?
+    post.text = data.get("text").or_missing(raw.get("text")).text(12_000, false)?
+    let media = data.get("media").optional_object()?
+    if post.text.is_empty() && !media.truthy() { fail malformed_response() }
+    let all = media.get("all")
+    if all.missing {
+        let items = media.get("photos").list()?
+        items.append_copy(media.get("videos").list()?)
+        post.read_media(items, false)?
+    } else {
+        post.read_media(all.list()?, false)?
+    }
+    if data.get("poll").present() { post.provider_warning(POLL) }
+    if data.get("article").present() { post.provider_warning(ARTICLE) }
+    if data.get("replying_to").truthy() || data.get("replying_to_status").truthy() || data.get("thread").truthy() {
+        post.provider_warning(CONVERSATION)
+    }
+    if media.get("external").present() { post.provider_warning("An external media or link preview is not shown.") }
+    let quote = Post {}
+    let quoted = data.get("quote")
+    if quoted.present() {
+        if !allow_quote { post.provider_warning(NESTED_QUOTE) }
+        else {
+            let nested = fx_post(quoted, false) ?? Card { post: Post {} }
+            quote = nested.post
+            if quote.id.is_empty() { post.provider_warning(QUOTE_UNAVAILABLE) }
+        }
+    }
+    post.read_avatar(author.get("avatar_url"))?
+    post.created_at = data.get("created_at").text(128, false)?
+    post.likes = data.get("likes").count()?
+    post.reposts = data.get("reposts").count()?
+    post.replies = data.get("replies").count()?
+    Card { post, quote }
+}
+
+priv fn check_fx_code(value: ApiValue) fails { UserError } {
+    if value.missing || !value.node.is_number() { fail malformed_response() }
+    // Any other integer is a service error, even if too large to fit in i64.
+    if value.node.as_i64().is_none() {
+        for b in value.node.raw_bytes() {
+            if b == '.' || b == 'e' || b == 'E' { fail malformed_response() }
+        }
+    }
+    let code = value.node.as_i64() ?? 0
+    if code == 401 || code == 403 || code == 404 { fail UserError { message: UNAVAILABLE } }
+    if code == 429 { fail UserError { message: "The post service is rate limited. Please try again later." } }
+    if code != 200 { fail UserError { message: "The post service is temporarily unavailable. Please try again later." } }
+}
+
+priv fn fetch_fx(id: str, primary: bool) -> Card needs { ProviderApi } fails { UserError } {
+    check_post_id(id)?
+    let body = ProviderApi.get("https://api.fxtwitter.com/2/status/$id", "")?
+    let doc = provider_document(body)?
+    let envelope = ApiValue { node: doc.root() }
+    check_fx_code(envelope.get("code"))?
+    let status = envelope.get("status").object()?
+    let card = fx_post(status, primary)?
+    if card.post.id != id { fail malformed_response() }
+    if !primary { return card }
+    let reply = status.get("replying_to")
+    let parent_id = if reply.is_object() { reply.get("status") } else { status.get("replying_to_status") }
+    let parent = parent_id.string_or_empty()
+    if !parent.is_empty() {
+        if parent != id {
+            let context = fetch_fx(parent, false) ?? Card { post: Post {} }
+            card.parent = context.post
+            card.parent.as_parent()
+        }
+        card.post.warnings = card.post.warnings.filter { w => w != CONVERSATION }
+        if card.parent.id.is_empty() { card.post.provider_warning(PARENT_UNAVAILABLE) }
+        if envelope.get("thread").truthy() || status.get("thread").truthy() {
+            card.post.provider_warning(CONVERSATION)
+        }
+    } else if envelope.get("thread").truthy() {
+        card.post.provider_warning(CONVERSATION)
+    }
+    card
+}
+
+// Bounded indexes are built once, including validation of unreferenced entries.
+priv fn ApiValue.index(v: ApiValue, key: str) -> Map<str, ApiValue> from { v } fails { UserError } {
+    let index: Map<str, ApiValue> = Map.new()
+    if !v.present() { return index }
+    let it = v.elements()?
+    while it.next(v.node) is .Some(node) {
+        let item = ApiValue { node }
+        let id = item.object()?.get(key).text(128, true)?
+        if index.contains(id) { fail malformed_response() }
+        index.insert(move id, item)
+    }
+    index
+}
+
+priv struct XIncludes {
+    priv users: Map<str, ApiValue>
+    priv media: Map<str, ApiValue>
+    priv posts: Map<str, ApiValue>
+}
+
+priv fn XIncludes.reference(includes: XIncludes, reference: ApiValue, avoid: str) -> Post fails { UserError } {
+    let id = reference.get("id").string_or_empty()
+    check_post_id(id)?
+    if id == avoid { fail malformed_response() }
+    let value = includes.posts.lookup(id) ?? fail malformed_response()
+    let card = x_post(value, includes, false)?
+    card.post
+}
+
+priv fn x_post(data: ApiValue, includes: XIncludes, primary: bool) -> Card fails { UserError } {
+    let author_id = data.object()?.get("author_id").text(128, true)?
+    let author = includes.users.lookup(author_id) ?? fail malformed_response()
+    let post = post_identity(data, author)?
+    let note = data.get("note_post").or_missing(data.get("note_tweet")).optional_object()?
+    post.text = note.get("text").or_missing(data.get("text")).text(12_000, false)?
+    let attachments = data.get("attachments").optional_object()?
+    let items: Vec<ApiValue> = []
+    let keys: Vec<str> = []
+    for key in attachments.get("media_keys").list()? { keys.push(key.text(128, true)?) }
+    for i in 0..keys.len() {
+        if includes.media.lookup(keys[i]) is .Some(item) { items.push(item) }
+        else { post.provider_warning("A media attachment is unavailable.") }
+    }
+    post.read_media(items, true)?
+    if post.text.is_empty() && items.is_empty() { fail malformed_response() }
+    if attachments.get("poll_ids").truthy() { post.provider_warning(POLL) }
+    if data.get("article").present() || data.get("article_title").present() { post.provider_warning(ARTICLE) }
+    let quote = Post {}
+    let parent = Post {}
+    let replying = false
+    let references = data.get("referenced_posts").or_missing(data.get("referenced_tweets"))
+    let refs = references.list()?
+    for reference in refs {
+        let kind = reference.object()?.get("type").string_or_empty()
+        if kind == "quoted" {
+            if !primary { post.provider_warning(NESTED_QUOTE) }
+            else if quote.id.is_empty() {
+                quote = includes.reference(reference, "") ?? Post {}
+                if quote.id.is_empty() { post.provider_warning(QUOTE_UNAVAILABLE) }
+            }
+        } else if kind == "replied_to" && primary && !replying {
+            replying = true
+            parent = includes.reference(reference, post.id) ?? Post {}
+            parent.as_parent()
+            if parent.id.is_empty() { post.provider_warning(PARENT_UNAVAILABLE) }
+        } else if kind == "replied_to" || kind == "retweeted" || kind == "reposted" {
+            post.provider_warning(CONVERSATION)
+        }
+    }
+    post.read_avatar(author.get("profile_image_url"))?
+    let metrics = data.get("public_metrics").optional_object()?
+    post.created_at = data.get("created_at").text(128, false)?
+    post.likes = metrics.get("like_count").count()?
+    post.reposts = metrics.get("repost_count").or_missing(metrics.get("retweet_count")).count()?
+    post.replies = metrics.get("reply_count").count()?
+    Card { post, quote, parent }
+}
+
+priv fn fetch_x(id: str, bearer: str) -> Card needs { ProviderApi } fails { UserError } {
+    for i in 0..bearer.len() {
+        if bearer.byte(i) < 33 {
+            fail UserError { message: "The official X provider requires a valid local Bearer token." }
+        }
+    }
+    check_post_id(id)?
+    let url = "https://api.x.com/2/tweets/$id"
+    url.push("?post.fields=created_at%2Cpublic_metrics%2Cattachments%2Cnote_post%2Carticle%2Cwithheld")
+    url.push("&expansions=author_id%2Cattachments.media_keys%2Creferenced_posts%2Cin_reply_to_user_id")
+    url.push("&user.fields=name%2Cusername%2Cprofile_image_url%2Cprotected")
+    url.push("&media.fields=type%2Curl%2Cpreview_image_url%2Calt_text%2Cvariants%2Cduration_ms")
+    let body = ProviderApi.get(url, bearer)?
+    let doc = provider_document(body)?
+    let envelope = ApiValue { node: doc.root() }
+    let data = envelope.get("data")
+    if !data.present() { fail UserError { message: UNAVAILABLE } }
+    let includes = envelope.get("includes").optional_object()?
+    let indexes = XIncludes {
+        users: includes.get("users").index("id")?,
+        media: includes.get("media").index("media_key")?,
+        posts: includes.get("posts").or_missing(includes.get("tweets")).index("id")?,
+    }
+    let card = x_post(data, indexes, true)?
+    if card.post.id != id { fail malformed_response() }
+    card
+}
+
+/// Resolve a public post and at most one quote and one replied-to post.
+/// Provider selection is explicit: an X failure never falls back to FxEmbed.
+pub fn fetch_post(id: str, bearer: str) -> Card needs { ProviderApi } fails { UserError } {
+    if bearer.is_empty() { fetch_fx(id, true)? } else { fetch_x(id, bearer)? }
+}

@@ -1,0 +1,37 @@
+namespace xto
+
+test "network: HTTP and transport errors are static, including redirect failures" {
+    for (status, term) in [
+        (0u64, "reach"), (1, "too long"), (2, "too large"), (301, "unavailable"),
+        (401, "access"), (403, "access"), (404, "deleted"), (410, "deleted"),
+        (429, "rate-limited"), (503, "unavailable"),
+    ] {
+        let .Err(err) = try provider_body(response_json("secret", status)) else { assert false; return }
+        assert err.message.contains(term) && !err.message.contains("secret")
+    }
+    assert provider_body(response_json("{}"))? == "{}"
+    assert (try provider_body(Response { status: 200, body: [255] })).is_err()
+}
+
+test "network: the final download gate requires an exact HTTPS authority" {
+    assert cdn("https://pbs.twimg.com/test?a=b", false)
+    assert cdn("HTTPS://VIDEO.TWIMG.COM/clip.mp4", true)
+    for url in ["https://pbs.twimg.com.evil/test", "https://pbs.twimg.com@evil/test",
+        "http://pbs.twimg.com/test", "https://pbs.twimg.com:80/test", "https://pbs.twimg.com/\\x",
+        "https://video.twimg.com/test", "file:///etc/hosts"] {
+        assert !cdn(url, false)
+    }
+    assert !cdn("https://pbs.twimg.com/movie.mp4", true)
+    assert !cdn("https://video.twimg.com/${std.text.repeat("a", 2050)}", true)
+}
+
+test "network: conversion budget caps individual requests and refuses expired work" {
+    provide { std.sys.Clock.Fixed } {
+        let budget = Budget { deadline: 12_345, video: false }
+        assert budget.left(20_000)? == 12_345
+        assert budget.left(10_000)? == 10_000
+        let expired = Budget { deadline: 0, video: true }
+        let .Err(err) = try expired.left(60_000) else { assert false; return }
+        assert err.message.contains("video took too long")
+    }
+}

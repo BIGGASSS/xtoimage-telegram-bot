@@ -1,0 +1,96 @@
+namespace xto
+
+/// No Show implementation: neither token should appear in diagnostics.
+pub struct Config {
+    pub token: str
+    pub bearer: str = ""
+    pub allowed: Set<u64> = Set.new()
+    pub private_only: bool = true
+    pub dark: bool = false
+    pub concurrency: u64 = 2
+    pub cooldown: u64 = 10
+    pub ffmpeg: str = "ffmpeg"
+}
+
+// In particular, a malformed allowlist must not be treated as an unset one.
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } fails { UserError } {
+    let value = std.sys.Env.var_strict(name) catch {
+        std.Malformed { .. } => fail UserError { message: "$name must be valid UTF-8." }
+    }
+    value ?? fallback.clone()
+}
+
+priv fn secret(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { UserError } {
+    let value = setting(name, "")?
+    let filename = setting("${name}_FILE", "")?
+    if filename.is_empty() { return value.trim() }
+    if !value.is_empty() {
+        fail UserError { message: "Set only $name or ${name}_FILE, not both." }
+    }
+    let contents = std.sys.Fs.read_text(filename) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail UserError { message: "Cannot read ${name}_FILE." }
+    }
+    contents.trim()
+}
+
+priv fn limit_setting(name: str, fallback: u64, high: u64) -> u64 needs { std.sys.Env } fails { UserError } {
+    let raw = setting(name, "$fallback")?
+    let value = std.num.parse_i64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow {} => fail UserError { message: "$name must be an integer." }
+    }
+    if value < 1 || value.to_u64() > high {
+        fail UserError { message: "$name must be between 1 and $high." }
+    }
+    value.to_u64()
+}
+
+priv fn allowlist(raw: str) -> Set<u64> fails { UserError } {
+    let allowed: Set<u64> = Set.new()
+    for part in raw.split(",") {
+        let s = part.trim()
+        if s.is_empty() { continue }
+        let id = std.num.parse_u64(s) catch {
+            std.Malformed { .. } if s.starts_with("-") => 0,
+            std.Malformed { .. } | std.Overflow {} => fail UserError { message: "ALLOWED_USER_IDS must be comma-separated numeric Telegram IDs." }
+        }
+        if id == 0 {
+            fail UserError { message: "ALLOWED_USER_IDS must contain positive Telegram user IDs." }
+        }
+        let _ = allowed.insert(id)
+    }
+    allowed
+}
+
+pub fn config() -> Config needs { std.sys.Env, std.sys.Fs } fails { UserError } {
+    let token = secret("TELEGRAM_BOT_TOKEN")?
+    if !token.contains(":") {
+        fail UserError { message: "Set TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN_FILE to a bot token." }
+    }
+    let provider = setting("POST_PROVIDER", "fxtwitter")?.ascii_lower_str()
+    if provider != "fxtwitter" && provider != "x_api" {
+        fail UserError { message: "POST_PROVIDER must be fxtwitter or x_api." }
+    }
+    let bearer = secret("X_BEARER_TOKEN")?
+    if provider == "x_api" && bearer.is_empty() {
+        fail UserError { message: "The x_api provider requires X_BEARER_TOKEN or X_BEARER_TOKEN_FILE." }
+    }
+    let theme = setting("DEFAULT_THEME", "light")?.ascii_lower_str()
+    if theme != "light" && theme != "dark" {
+        fail UserError { message: "DEFAULT_THEME must be light or dark." }
+    }
+    let private_only = setting("PRIVATE_CHATS_ONLY", "true")?.ascii_lower_str()
+    if private_only != "true" && private_only != "false" {
+        fail UserError { message: "PRIVATE_CHATS_ONLY must be true or false." }
+    }
+    let ffmpeg = setting("FFMPEG_EXECUTABLE_PATH", "")?
+    Config {
+        token,
+        bearer: if provider == "x_api" { bearer } else { "" },
+        allowed: allowlist(setting("ALLOWED_USER_IDS", "")?)?,
+        private_only: private_only == "true",
+        dark: theme == "dark",
+        concurrency: limit_setting("MAX_CONCURRENCY", 2, 4)?,
+        cooldown: limit_setting("USER_COOLDOWN_SECONDS", 10, 3600)?,
+        ffmpeg: if ffmpeg.is_empty() { "ffmpeg" } else { ffmpeg },
+    }
+}

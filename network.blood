@@ -1,0 +1,114 @@
+namespace xto
+
+/// The seam for offline Bot API, provider and CDN integration tests.
+pub service Transport {
+    fn call(req: Request) -> Response
+    fn batch(reqs: Vec<Request>) -> Vec<Response>
+    fn send(req: Request, fields: Map<str, str>, field: str, filename: str, data: Vec<u8>) -> Response
+}
+
+pub layer Curl: Transport needs { Http } {
+    fn call(req: Request) -> Response { request(req) }
+    fn batch(reqs: Vec<Request>) -> Vec<Response> { download_all(reqs) }
+    fn send(req: Request, fields: Map<str, str>, field: str, filename: str, data: Vec<u8>) -> Response {
+        upload(req, fields, field, filename, data)
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+@derive(Copy)
+pub struct Budget { pub deadline: u64, pub video: bool }
+
+pub fn Budget.left(b: Budget, cap: u64) -> u64 needs { std.sys.Clock } fails { UserError } {
+    let now = now_ms()
+    if now >= b.deadline {
+        let kind = if b.video { "video" } else { "image" }
+        fail UserError { message: "That $kind took too long to prepare. Please try again shortly." }
+    }
+    std.num.min(cap, b.deadline - now)
+}
+
+priv fn successful(status: u64) -> bool { status >= 200 && status < 300 }
+
+priv fn provider_body(response: Response) -> str fails { UserError } {
+    if !successful(response.status) {
+        let message = match response.status {
+            0 => "Could not reach the post provider. Please try again later.",
+            1 => "The post provider took too long to respond. Please try again.",
+            2 => "The post or its media is too large to process safely.",
+            429 => "The post provider is rate-limited. Please try again in a few minutes.",
+            401 | 403 => "The provider cannot access this post. It may be protected, or provider access needs attention.",
+            404 | 410 => "This post is unavailable. It may have been deleted or made private.",
+            _ => "The post provider is unavailable right now. Please try again later.",
+        }
+        fail UserError { message }
+    }
+    std.text.from_utf8(response.body) ?? fail UserError { message: "The post provider returned an unreadable response." }
+}
+
+/// Overlap the upload indicator with the first lookup, not the optional parent lookup.
+pub layer Lookup(id: str, indicator: Request, budget: Budget): ProviderApi needs { Transport, std.sys.Clock } {
+    fn get(url: str, bearer: str) -> str fails { UserError } {
+        let req = Request { url: url.clone(), bearer: bearer.clone(), timeout_ms: budget.left(20_000)? }
+        if bearer.is_empty() && !url.ends_with("/$id") { return provider_body(Transport.call(req))? }
+        let results = Transport.batch([req, indicator.clone()])
+        provider_body(results[0])?
+    }
+}
+
+priv fn cdn(url: str, video: bool) -> bool {
+    if url.is_empty() || url.len() > 2048 || url.contains("\\") { return false }
+    let prefix = if video { "https://video.twimg.com/" } else { "https://pbs.twimg.com/" }
+    url.ascii_lower_str().starts_with(prefix)
+}
+
+priv fn want_image(mut urls: Set<str>, url: str) {
+    if cdn(url, false) { let _ = urls.insert(url.clone()) }
+}
+
+priv fn collect_images(mut urls: Set<str>, post: Post) {
+    want_image(mut urls, post.avatar_url)
+    for item in post.media { want_image(mut urls, item.url) }
+}
+
+pub struct Assets {
+    pub images: Map<str, Vec<u8>> = Map.new()
+    pub source: Vec<u8> = []
+}
+
+priv const CLIP_FAILED: str = "The video could not be downloaded. Please try again later."
+
+/// The large transfer goes first so it doesn't queue behind thumbnails. No
+/// media data is cached across updates. A failed image becomes a placeholder.
+pub fn load_assets(card: Card, clip: Media, budget: Budget) -> Assets needs { Transport, std.sys.Clock } fails { UserError } {
+    let requests: Vec<Request> = []
+    if budget.video {
+        if !cdn(clip.video_url, true) { fail UserError { message: CLIP_FAILED } }
+        requests.push(Request { url: clip.video_url.clone(), limit: 40_000_000, timeout_ms: budget.left(60_000)? })
+    }
+    let urls: Set<str> = Set.new()
+    collect_images(mut urls, card.post)
+    collect_images(mut urls, card.parent)
+    collect_images(mut urls, card.quote)
+    for url in urls.items_view() {
+        requests.push(Request { url: url.clone(), limit: 8_000_000, timeout_ms: budget.left(20_000)? })
+    }
+    let assets = Assets {}
+    if requests.is_empty() { return assets }
+    let responses = Transport.batch(requests)
+    for i in 0..requests.len() {
+        let status = responses[i].status
+        if i == 0 && budget.video {
+            if status == 2 { fail UserError { message: "This video is too large to download. Try /image instead." } }
+            let data = responses[i].body.view_of()
+            if !successful(status) || data.len < 12 || std.bytes.load_u32_be(data, 4) != 0x66747970 {
+                fail UserError { message: CLIP_FAILED }
+            }
+            assets.source = std.mem.take(mut responses[i].body)
+        } else if successful(status) {
+            assets.images.insert(requests[i].url.clone(), std.mem.take(mut responses[i].body))
+        }
+    }
+    assets
+}

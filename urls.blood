@@ -1,0 +1,88 @@
+namespace xto
+
+pub struct PostLink {
+    pub id: str
+    pub url: str
+}
+
+priv fn bad_post_link() -> UserError {
+    UserError { message: "Send a public X post link like https://x.com/username/status/1234567890." }
+}
+
+priv fn post_host(host: str) -> bool {
+    match host.ascii_lower_str() {
+        "x.com" | "www.x.com" | "mobile.x.com" | "twitter.com" | "www.twitter.com" | "mobile.twitter.com" => true,
+        _ => false,
+    }
+}
+
+priv fn post_handle(name: str) -> bool {
+    if name.is_empty() || name.len() > 15 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+/// Validate the raw authority and path without URL normalization, redirects or decoding.
+pub fn parse_post_url(raw: str) -> PostLink fails { UserError } {
+    if raw.contains("\\") { fail bad_post_link() }
+    let end = raw.find_byte_from(0, { b => b == '?' || b == '#' }) ?? raw.len()
+    if end > 0 && raw.byte(end - 1) == '/' { end -= 1 }
+    let parts = raw[0..end].clone().split("/")
+    if parts.len() < 6 { fail bad_post_link() }
+    let scheme = parts[0].ascii_lower_str()
+    if (scheme != "https:" && scheme != "http:") || !parts[1].is_empty() || !post_host(parts[2]) {
+        fail bad_post_link()
+    }
+    if !post_handle(parts[3]) { fail bad_post_link() }
+    let status: u64 = if parts[3] == "i" && parts[4] == "web" { 5 } else { 4 }
+    if parts[status] != "status" || parts.len() < status + 2 { fail bad_post_link() }
+    let id = parts[status + 1].clone()
+    if id.len() < 2 || id.len() > 20 || id.skip_bytes(0, std.text.is_ascii_digit) != id.len() {
+        fail bad_post_link()
+    }
+    if parts.len() != status + 2 {
+        if parts.len() != status + 4 { fail bad_post_link() }
+        let kind = parts[status + 2]
+        let index = parts[status + 3]
+        if (kind != "photo" && kind != "video") || index.len() != 1 || index.byte(0) < '1' || index.byte(0) > '4' {
+            fail bad_post_link()
+        }
+    }
+    PostLink { url: "https://x.com/${parts[3]}/status/$id", id }
+}
+
+priv fn link_punctuation(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == '!' || b == '?' || b == ')' || b == '\'' || b == '"'
+}
+
+/// Count *all* literal HTTP(S) candidates before deciding whether the single one is valid.
+pub fn extract_post_link(text: str) -> PostLink fails { UserError } {
+    let one_link = UserError { message: "Please send one public X post link at a time." }
+    let lower = text.ascii_lower_str()
+    let start: u64 = 0
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let at = lower.find_from("http", i) ?? break
+        i = at + 4
+        if i < lower.len() && lower.byte(i) == 's' { i += 1 }
+        if !lower[i..lower.len()].starts_with("://") { continue }
+        i += 3
+        let body = i
+        while i < text.len() {
+            let next = text.decode_char(i)
+            if std.text.is_whitespace(next.c) || next.c == '<' || next.c == '>' { break }
+            i += next.len
+        }
+        if i > body {
+            if end != 0 { fail one_link }
+            start = at
+            end = text.rskip_bytes(i, link_punctuation)
+        }
+    }
+    if end == 0 { fail one_link }
+    parse_post_url(text[start..end])?
+}
