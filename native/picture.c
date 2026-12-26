@@ -372,6 +372,9 @@ int xto_picture(cairo_t *cr, const unsigned char *data, size_t len,
     cairo_transform(cr, &transforms[orient - 1]);
     cairo_set_source_surface(cr, s, -sw * 0.5, -sh * 0.5);
     cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+    // Retain fine lettering and linework when shrinking attachments.
+    if (!cover && scale < 1.0)
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
     cairo_fill(cr);
     cairo_restore(cr);
     cairo_append_path(cr, path);

@@ -103,6 +103,28 @@ priv fn red_picture() -> Vec<u8> {
     std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAwAAAAGCAIAAAB4jOjWAAAAE0lEQVQI12P8z0AYMBGhZlAqAgDiNQELkmxaPgAAAABJRU5ErkJggg==", .Standard) ?? []
 }
 
+priv fn portrait_picture() -> Vec<u8> {
+    // Opaque blue 3:4 portrait.
+    std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAkAAAAMCAIAAAA/PgD0AAAAFUlEQVR4nGNkYPjPgAMw4ZIYlcMJAFzSARch7nlZAAAAAElFTkSuQmCC", .Standard) ?? []
+}
+
+test "portrait screenshots fill both cells without side bars" {
+    provide { Draw } {
+        let pictures: Map<str, Vec<u8>> = Map.new()
+        pictures.insert("blue", portrait_picture())
+        let p = Post { media: [Media { url: "blue" }, Media { url: "blue" }] }
+        let frame = render(Card { post: p }, pictures, true, Slot {})?
+        // Each cell is 477 pixels wide, so a 3:4 screenshot needs 636 pixels.
+        assert frame.height == 56 + 84 + 30 + 2 + 636 + 52
+        let rows = scanlines(frame.png)?
+        let middle: u64 = (171 + 318) * 3241 + 1
+        for x in [62u64, 536, 543, 1017] {
+            assert std.bytes.load_u24_be(rows, middle + x * 3) == 0x0000ff
+        }
+        assert std.bytes.load_u24_be(rows, middle + 540 * 3) == 0x2f3d4b
+    }
+}
+
 test "actual image bytes: avatar crop, single aspect, static badge and four aligned cells" {
     provide { Draw } {
         let pictures: Map<str, Vec<u8>> = Map.new()
@@ -119,7 +141,7 @@ test "actual image bytes: avatar crop, single aspect, static badge and four alig
         p.media = [still.clone(), motion, still.clone(), still, Media { url: "absent" }]
         let many = render(Card { post: p.clone() }, pictures, false, Slot {})?
         assert !many.missing_media
-        assert many.height == 56 + 84 + 30 + 2 + 340*2 + 4 + 52
+        assert many.height == 56 + 84 + 30 + 2 + 239*2 + 4 + 52
         p.media[1].video = false
         let photos = render(Card { post: p }, pictures, false, Slot {})?
         assert many.png != photos.png
@@ -151,10 +173,12 @@ test "live video: black slot, transparent PNG center and only the grid's outside
     provide { Draw } {
         let pictures: Map<str, Vec<u8>> = Map.new()
         pictures.insert("red", red_picture())
-        let p = Post { media: [Media { url: "red" }, Media { url: "red", video: true }] }
+        pictures.insert("blue", portrait_picture())
+        let p = Post { media: [Media { url: "red" }, Media { url: "blue", video: true }] }
         let f = render(Card { post: p }, pictures, false, Slot { section: "post", index: 1 })?
         let r = f.slot
-        assert r.x == 542 && r.width == 477 && r.height == 340
+        // 2:1 and 3:4 share one row, at widths proportional to their aspects.
+        assert r.x == 759 && r.width == 260 && r.height == 347
         assert_png(f.cover, r.width, r.height)
         assert f.cover[25] == 6
         let card = scanlines(f.png)?
@@ -184,6 +208,17 @@ test "previewless video has a full-size region in all three sections" {
     }
 }
 
+test "previewless live clip keeps its fallback size beside a wide image" {
+    provide { Draw } {
+        let assets: Map<str, Vec<u8>> = Map.new()
+        assets.insert("red", red_picture())
+        let post = Post { media: [Media { url: "red" }, Media { video: true }] }
+        let frame = render(Card { post }, assets, true, Slot { section: "post", index: 1 })?
+        assert frame.slot.width == 477 && frame.slot.height == 540
+        assert !frame.missing_media
+    }
+}
+
 test "reject overlong metadata and post bodies, excessive height and absent live slots" {
     provide { Draw } {
         validate_post(Post { text: "猫".repeat(12000) })?
@@ -209,8 +244,8 @@ test "three attachments span the top row; the lower-right video masks one corner
         let frame = render(Card { post: p }, assets, true, Slot { section: "post", index: 2 })?
         assert frame.missing_media
         let r = frame.slot
-        assert r.y == 56 + 84 + 30 + 1 + 380 + 4
-        assert r.x == 542 && r.width == 477 && r.height == 340
+        assert r.y == 56 + 84 + 30 + 1 + 479 + 4
+        assert r.x == 542 && r.width == 477 && r.height == 239
         let mask = scanlines(frame.cover)?
         assert mask[4] == 0 && mask[r.width*4] == 0
         assert mask[mask.len()-1] == 255
@@ -225,7 +260,26 @@ test "EXIF orientation 6 uses portrait height for a single landscape-encoded JPE
         let p = Post { id: "1", media: [Media { url: "portrait" }] }
         let frame = render(Card { post: p }, pictures, false, Slot {})?
         assert !frame.missing_media
-        assert frame.height == 56 + 84 + 30 + 2 + 640 + 52
+        assert frame.height == 56 + 84 + 30 + 2 + 1920 + 52
+        // A 1:4 image reaches the height limit: center a narrower border
+        // around the photo instead of letterboxing a full-width frame.
+        let rows = scanlines(frame.png)?
+        let middle: u64 = (171 + 960) * 3241 + 1
+        assert std.bytes.load_u24_be(rows, middle + 290 * 3) == 0xffffff
+        assert std.bytes.load_u24_be(rows, middle + 310 * 3) != 0xffffff
+    }
+}
+
+test "portrait-heavy threads retry with compact media before hitting the card limit" {
+    provide { std.sys.Host, Draw } {
+        let pictures: Map<str, Vec<u8>> = Map.new()
+        pictures.insert("portrait", std.sys.Fs.read("tests/fixtures/portrait.jpg")?)
+        let p = Post { id: "1", text: "Still visible", media: [Media { url: "portrait", video: true }] }
+        let card = Card { post: p.clone(), parent: p.clone(), quote: p }
+        let frame = render(card, pictures, true, Slot { section: "quote" })?
+        assert frame.height < 6000 && !frame.missing_media
+        assert frame.slot.height == 420 && frame.slot.width == 105
+        assert_png(frame.cover, 105, 420)
     }
 }
 

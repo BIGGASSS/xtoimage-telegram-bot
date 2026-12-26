@@ -57,6 +57,7 @@ priv struct Sheet {
     c: Canvas
     colors: Palette
     missing: bool = false
+    compact: bool = false
     slot: Rect = Rect {}
     grid: Rect = Rect {}
     radius: u64 = 0
@@ -422,20 +423,44 @@ priv fn grid_style(section: str) -> GridStyle {
     }
 }
 
-priv fn cell_height(style: GridStyle, count: u64, i: u64, images: Map<str, Vec<u8>>, url: str, live: bool) -> u64 needs { Draw } {
-    let fallback = if live { style.video } else { style.empty }
-    if url.is_empty() { return fallback }
-    let .Some(data) = images.get_view(url) else { return fallback }
-    if data.is_empty() || data.len() > MAX_PICTURE_BYTES { return fallback }
-    if count == 1 {
-        let w: u64 = 0
-        let h: u64 = 0
-        Draw.picture_size(data.view_of(), mut w, mut h)
-        if w == 0 || h == 0 { return fallback }
-        let natural = ((style.width-2) * h + w/2) / w
-        return std.num.clamp(natural, 16, style.single)
+priv fn aspect(images: Map<str, Vec<u8>>, url: str) -> f64 needs { Draw } {
+    let .Some(data) = images.get_view(url) else { return 0.0 }
+    let w: u64 = 0
+    let h: u64 = 0
+    Draw.picture_size(data.view_of(), mut w, mut h)
+    if w == 0 || h == 0 { 0.0 } else { w.to_f64() / h.to_f64() }
+}
+
+@derive(Copy)
+priv struct MediaRow {
+    width: u64
+    height: u64
+    left: u64
+}
+
+// Both photos have the same displayed height. Their widths therefore divide
+// the available pixels in proportion to their EXIF-oriented aspect ratios.
+priv fn media_row(style: GridStyle, a: f64, b: f64, pair: bool, fallback: u64, limit: u64) -> MediaRow {
+    let gap = if pair { style.gap } else { 0 }
+    let space = style.width - 2 - gap
+    if a == 0.0 && b == 0.0 {
+        return MediaRow { width: style.width-2, height: fallback, left: if pair { space/2 } else { space } }
     }
-    if i == 0 && count == 3 { style.wide } else { style.pair }
+    // A missing preview borrows its neighbor's shape.
+    let first = if a == 0.0 { b } else { a }
+    let second = if pair && b == 0.0 { first } else { b }
+    let sum = first + second
+    let natural = (space.to_f64() / sum).round().to_u64()
+    let height = std.num.clamp(natural, 16, limit)
+    // For very tall media, shrink the frame too, not just the image inside it.
+    let minimum: u64 = if pair { 32 } else { 16 }
+    let width = if natural > limit {
+        std.num.clamp((height.to_f64() * sum).round().to_u64(), minimum, space)
+    } else { space }
+    let left = if pair {
+        std.num.clamp((width.to_f64() * first / sum).round().to_u64(), 16, width-16)
+    } else { width }
+    MediaRow { width: width+gap, height, left }
 }
 
 priv fn thumbnail_badge(c: Canvas, r: Rect) needs { Draw } {
@@ -452,6 +477,7 @@ priv fn thumbnail_badge(c: Canvas, r: Rect) needs { Draw } {
     let label = "Video thumbnail"
     let font = CardFont { size: 17, line: 22.0, weight: 600, tracking: 0.2 }
     let size = shape(c, label, 0, font)
+    if r.width < size.w+64 { return }
     let y = r.y + r.height - 54
     fill_box(c, bounds(r.x+18, y, size.w+28, 36), 18, 0xb8000000)
     Draw.paint(c, r.x+30, y+7, 0xffffffff)
@@ -463,11 +489,12 @@ priv fn media_cell(mut s: Sheet, r: Rect, item: Media, images: Map<str, Vec<u8>>
     Draw.clip(s.c)
     fill_box(s.c, r, 0, s.colors.media)
     if image(s.c, images, item.url, r, 0, 0) {
-        if item.video && r.height >= 150 { thumbnail_badge(s.c, r) }
+        if item.video && r.width >= 96 && r.height >= 150 { thumbnail_badge(s.c, r) }
     } else {
         s.missing = true
         let label = if item.video { "Video thumbnail unavailable" } else { "Image unavailable" }
         let font = CardFont { size: if compact { 18 } else { 21 }, line: 30.0 }
+        if shape(s.c, label, 0, font).w+12 > r.width { label = "?" }
         center(s.c, label, r, font, s.colors.muted)
     }
     Draw.restore(s.c)
@@ -478,41 +505,58 @@ priv fn media_grid(mut s: Sheet, p: Post, images: Map<str, Vec<u8>>, section: st
     let style = grid_style(section)
     let count = std.num.min(4, p.media.len())
     let y = top + style.margin
-    let rows: [u64; 2] = [0, 0]
-    // In a three-cell grid the top image occupies both columns. Each row
-    // shares its tallest cell, so a missing neighbor cannot leave a blank strip.
-    let shift: u64 = if count == 3 { 1 } else { 0 }
-    for i in 0..count {
-        let row = (i+shift)/2
-        let active = live.section == section && live.index == i
-        let h = cell_height(style, count, i, images, p.media[i].url, active)
-        rows[row] = std.num.max(rows[row], h)
+    // Three attachments retain the full-width first row, then a pair.
+    let rows: Vec<MediaRow> = []
+    let i: u64 = 0
+    while i < count {
+        let pair = (count-i)%2 == 0
+        let first = aspect(images, p.media[i].url)
+        let second = if pair { aspect(images, p.media[i+1].url) } else { 0.0 }
+        // If the playing clip has no preview, its aspect is unknown. Keep
+        // the original video slot rather than guessing from its neighbor.
+        let previewless = live.section == section && ((live.index == i && first == 0.0)
+            || (pair && live.index == i+1 && second == 0.0))
+        if previewless { first = 0.0; second = 0.0 }
+        let fallback = if previewless { style.video } else { style.empty }
+        let limit = if !s.compact { 1920 } else if pair { style.pair }
+            else if count == 3 { style.wide } else { style.single }
+        rows.push(media_row(style, first, second, pair, fallback, limit))
+        i += if pair { 2 } else { 1 }
     }
-    let gap = if count > 2 { style.gap } else { 0 }
-    let height = rows[0] + rows[1] + gap
+    let height = rows[0].height + if rows.len() == 2 { style.gap + rows[1].height } else { 0 }
     if y + height + 2 > MAX_HEIGHT { fail UserError { message: TOO_TALL } }
-    let grid = bounds(style.x+1, y+1, style.width-2, height)
-    fill_box(s.c, bounds(style.x, y, style.width, height+2), style.radius, s.colors.line)
-    Draw.save(s.c)
-    path(s.c, grid, style.radius-1)
-    Draw.clip(s.c)
-    let left = (grid.width-style.gap)/2
-    for i in 0..count {
-        let row = (i+shift)/2
-        let full = count == 1 || (count == 3 && i == 0)
-        let right = !full && (i+shift)%2 == 1
-        let x = if right { grid.x+left+style.gap } else { grid.x }
-        let w = if full { grid.width } else if right { grid.width-left-style.gap } else { left }
-        let cell = bounds(x, grid.y + row*(rows[0]+style.gap), w, rows[row])
-        if live.section == section && live.index == i {
-            s.slot = cell
-            s.grid = grid
-            s.radius = style.radius-1
-        } else {
-            media_cell(mut s, cell, p.media[i], images, section != "post")
+
+    // Equal-width rows share a single rounded outline. A narrower capped row
+    // gets its own centered outline and video mask rather than empty gutters.
+    let joined = rows.len() == 2 && rows[0].width == rows[1].width
+    let row_y = y+1
+    i = 0
+    for row in rows {
+        let x = style.x + (style.width-row.width)/2
+        let grid = if joined { bounds(x, y+1, row.width, height) } else { bounds(x, row_y, row.width, row.height) }
+        if !joined || i == 0 {
+            fill_box(s.c, bounds(x-1, grid.y-1, grid.width+2, grid.height+2), style.radius, s.colors.line)
         }
+        Draw.save(s.c)
+        path(s.c, grid, style.radius-1)
+        Draw.clip(s.c)
+        let columns: u64 = if row.left == row.width { 1 } else { 2 }
+        for col in 0..columns {
+            let offset = if col == 0 { 0 } else { row.left+style.gap }
+            let w = if col == 0 { row.left } else { row.width-offset }
+            let cell = bounds(x+offset, row_y, w, row.height)
+            if live.section == section && live.index == i {
+                s.slot = cell
+                s.grid = grid
+                s.radius = style.radius-1
+            } else {
+                media_cell(mut s, cell, p.media[i], images, section != "post")
+            }
+            i += 1
+        }
+        Draw.restore(s.c)
+        row_y += row.height+style.gap
     }
-    Draw.restore(s.c)
     y + height + 2
 }
 
@@ -549,17 +593,28 @@ priv fn quoted_post(mut s: Sheet, p: Post, images: Map<str, Vec<u8>>, live: Slot
 /// A nonempty live section also produces an RGBA PNG over the black video slot.
 pub fn render(card: Card, images: Map<str, Vec<u8>>, dark: bool, live: Slot) -> Frame needs { Draw } fails { UserError } {
     validate_post(card.post)?
+    if !card.parent.id.is_empty() { validate_post(card.parent)? }
+    if !card.quote.id.is_empty() { validate_post(card.quote)? }
+    let has_media = !card.post.media.is_empty() || !card.parent.media.is_empty() || !card.quote.media.is_empty()
+    // A long post or several portrait-heavy sections may not all fit at
+    // full width. Retry with the original row height budgets before rejecting.
+    draw_card(card, images, palette(dark), live, false) catch {
+        UserError { message } if message == TOO_TALL && has_media =>
+            draw_card(card, images, palette(dark), live, true)?,
+        e => fail e,
+    }
+}
+
+priv fn draw_card(card: Card, images: Map<str, Vec<u8>>, colors: Palette, live: Slot, compact: bool) -> Frame needs { Draw } fails { UserError } {
     let parent = !card.parent.id.is_empty()
     let quote = !card.quote.id.is_empty()
-    if parent { validate_post(card.parent)? }
-    if quote { validate_post(card.quote)? }
     // Let Pango choose emoji fallback. Explicitly naming Noto Color Emoji can
     // make Fontconfig prefer its keycap glyphs for ordinary digits and spaces.
     let .Some(canvas) = Draw.open(CARD_WIDTH, MAX_HEIGHT, c"Inter,Segoe UI,Helvetica Neue,Noto Sans,Arial,Noto Sans CJK JP,sans-serif") else {
         fail UserError { message: RENDER_ERROR }
     }
     defer Draw.close(canvas)
-    let s = Sheet { c: canvas, colors: palette(dark) }
+    let s = Sheet { c: canvas, colors, compact }
     let y: u64 = 56
     if parent { y = parent_post(mut s, card.parent, images, live, y)? }
     y = headline(s, card.post, images, y)
