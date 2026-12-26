@@ -26,15 +26,6 @@ priv fn caption(card: Card, missing: bool, clip: Media) -> str {
     text
 }
 
-priv fn selected(card: Card, live: Slot) -> Media {
-    match live.section {
-        "post" => card.post.media[live.index].clone(),
-        "parent" => card.parent.media[live.index].clone(),
-        "quote" => card.quote.media[live.index].clone(),
-        _ => Media {},
-    }
-}
-
 priv fn convert(cfg: Config, msg: Message, action: Action) -> bool
     needs { Transport, Draw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UserError } {
     let video = action.mode == "video"
@@ -44,21 +35,22 @@ priv fn convert(cfg: Config, msg: Message, action: Action) -> bool
     let live = if video { live_slot(card)? } else { Slot {} }
     let clip = selected(card, live)
     let assets = load_assets(card, clip, budget)?
-    let frame = render(card, assets.images, action.dark, live)?
     let theme = if action.dark { "dark" } else { "light" }
     let name = "x-${card.post.id}-$theme"
     let item = Delivery {
-        mode: action.mode.clone(), filename: "$name.png", url: card.post.url.clone(),
-        caption: caption(card, frame.missing_media, clip),
+        mode: action.mode.clone(), caption: "", filename: "$name.png", url: card.post.url.clone(),
     }
     if video {
-        let output = compose(frame, assets.source, !clip.animated, cfg.ffmpeg, budget.left(150_000)?)?
+        let output = compose(card, assets, action.dark, live, cfg.ffmpeg, budget.left(150_000)?)?
+        item.caption = caption(card, output.missing_media, clip)
         item.mode = if clip.animated { "animation" } else { "video" }
         item.filename = "$name.mp4"
         item.width = output.width
         item.height = output.height
         return deliver(cfg, msg, item, output.data, budget)?
     }
+    let frame = render(card, assets.images, action.dark, live)?
+    item.caption = caption(card, frame.missing_media, clip)
     if frame.png.len() > 45_000_000 { fail UserError { message: "This image is too large to send safely." } }
     if frame.png.len() > 9_500_000 { item.mode = "document" }
     deliver(cfg, msg, item, frame.png, budget)?

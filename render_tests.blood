@@ -213,9 +213,15 @@ test "previewless live clip keeps its fallback size beside a wide image" {
         let assets: Map<str, Vec<u8>> = Map.new()
         assets.insert("red", red_picture())
         let post = Post { media: [Media { url: "red" }, Media { video: true }] }
-        let frame = render(Card { post }, assets, true, Slot { section: "post", index: 1 })?
+        let card = Card { post }
+        let live = Slot { section: "post", index: 1 }
+        let frame = render(card, assets, true, live)?
         assert frame.slot.width == 477 && frame.slot.height == 540
         assert !frame.missing_media
+        live.aspect = 0.5
+        let measured = render(card, assets, true, live)?
+        assert measured.slot.width == 191 && measured.slot.height == 382
+        assert_png(measured.cover, 191, 382)
     }
 }
 

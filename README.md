@@ -69,7 +69,9 @@ Send one literal `x.com` or `twitter.com` status URL, including mobile, `www`, `
 
 Media rows follow the images’ display aspect ratios, including EXIF rotation. Paired images share a height and divide the row proportionally. Very tall images get a narrower, centered frame. If the card would exceed 6,000 px, the renderer tries smaller rows before rejecting it. For small text in screenshots, use `/file` to avoid Telegram’s photo compression.
 
-`/video` chooses the first playable video or GIF in the main post, then the quote, then the parent. Other clips stay still. The bot prefers the best MP4 up to 2.5 Mbit/s that fits the download budget. Downloads are capped at 40 MB. Videos keep their sound; GIFs are muted. The output is limited to 60 seconds and 1920 px tall. The caption notes trimming when duration metadata is available.
+`/video` chooses the first playable video or GIF in the main post, then the quote, then the parent. The playing tile uses the downloaded clip’s display proportions, including rotation and non-square pixels, even if the thumbnail is missing or cropped. If probing is unavailable, the renderer falls back to the thumbnail or a default slot. Other clips stay still.
+
+The bot prefers the best MP4 up to 2.5 Mbit/s that fits the download budget. Downloads are capped at 40 MB. Lanczos scaling and H.264 CRF 20 preserve detail within the 4 Mbit/s video rate limit. Videos keep their sound; GIFs are muted. The output is limited to 60 seconds and 1920 px tall. The caption notes trimming when duration metadata is available.
 
 ## Providers and settings
 
