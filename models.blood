@@ -38,6 +38,8 @@ pub struct Card {
 pub struct Slot {
     pub section: str = ""
     pub index: u64 = 0
+    // Display width / height of the playing stream, or zero until probed.
+    pub aspect: f64 = 0.0
 }
 
 @derive(Copy)
@@ -59,6 +61,7 @@ pub struct Frame {
 
 pub struct Video {
     pub data: Vec<u8>
+    pub missing_media: bool
     pub width: u64
     pub height: u64
 }

@@ -50,11 +50,21 @@ test "video: ffmpeg only reads local files and scales once before looping" {
     assert whitelists == 3
 }
 
+test "video: frame header uses rotated dimensions and ignores unspecified pixel aspect" {
+    assert display_aspect("#dimensions 0: 180x320\n#sar 0: 3/4\n") == 0.421875
+    assert display_aspect("#dimensions 0: 180x320\n#sar 0: 0/1\n") == 0.5625
+    assert display_aspect("") == 0.0
+}
+
+priv fn video_card() -> Card {
+    Card { post: Post { id: "1", media: [Media { video: true, video_url: "clip", url: "preview" }] } }
+}
+
 test "video: missing executable is unavailable" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Draw } {
         let path = "/missing/xto/ffmpeg"
         assert !video_available(path)
-        let .Err(error) = try compose(video_test_frame(), [], false, path, 1) else { assert false; return }
+        let .Err(error) = try compose(video_card(), Assets {}, false, Slot { section: "post" }, path, 1) else { assert false; return }
         assert error.message == "Video rendering isn’t set up on this bot."
     }
 }
@@ -69,24 +79,10 @@ priv fn fixture_ffmpeg(move args: Vec<str>) -> std.sys.Output
     std.sys.Process.run(cmd)?
 }
 
-priv fn video_fixture(dir: str, height: u64, slot: Rect) -> Frame
+priv fn video_fixture_clip(dir: str, filter: str = "color=c=red:s=320x180:r=25:d=1") -> Vec<u8>
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let _ = fixture_ffmpeg([
-        "-f", "lavfi", "-i", "color=c=white:s=1080x$height,format=rgb24",
-        "-frames:v", "1", "$dir/card.png",
-    ])?
-    let cover_filter = "color=c=white@0.0:s=${slot.width}x${slot.height},format=rgba,drawbox=x=0:y=0:w=16:h=16:color=white@1:t=fill:replace=1"
-    let _ = fixture_ffmpeg(["-f", "lavfi", "-i", cover_filter, "-frames:v", "1", "$dir/cover.png"])?
-    Frame {
-        width: 1080, height, slot,
-        png: std.sys.Fs.read("$dir/card.png")?, cover: std.sys.Fs.read("$dir/cover.png")?,
-    }
-}
-
-priv fn video_fixture_clip(dir: str) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let _ = fixture_ffmpeg([
-        "-f", "lavfi", "-i", "color=c=red:s=320x180:r=25:d=1",
+        "-f", "lavfi", "-i", filter.clone(),
         "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest", "$dir/clip.mp4",
     ])?
@@ -106,20 +102,26 @@ priv fn video_probe(dir: str, result: Video) -> (Vec<u8>, str)
 
 @timeout(ms: 60_000)
 test "video: real ffmpeg plays the clip inside the slot under its cover with audio" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Draw } {
         if !video_available() { return }
         let temp = std.r#test.TempDir.with_prefix("probe")?
         defer std.r#test.TempDir.close(move temp)?
         let dir = temp.path()
-        let frame = video_fixture(dir, 800, video_test_frame().slot)?
-        let result = compose(frame, video_fixture_clip(dir)?)?
-        assert result.width == 1080 && result.height == 800
+        let card = video_card()
+        let live = live_slot(card)?
+        let assets = Assets { source: video_fixture_clip(dir)? }
+        assets.images.insert("preview", std.sys.Fs.read("tests/art/avatar.png")?)
+        let result = compose(card, assets, false, live)?
+        live.aspect = 16.0/9.0
+        let frame = render(card, assets.images, false, live)?
+        assert result.width == 1080 && result.height == frame.height/2*2
         let (pixels, info) = video_probe(dir, result)?
-        assert pixels.len() == 1080 * 800 * 3
-        let center: u64 = (380 * 1080 + 420) * 3
+        assert pixels.len() == result.width * result.height * 3
+        let r = frame.slot
+        let center = ((r.y+r.height/2) * 1080 + r.x+r.width/2) * 3
         assert pixels[center] > 200 && pixels[center + 1] < 60 && pixels[center + 2] < 60
         let background: u64 = (20 * 1080 + 20) * 3
-        let corner: u64 = (204 * 1080 + 104) * 3
+        let corner = ((r.y+3) * 1080 + r.x+3) * 3
         for channel in 0..3 {
             assert pixels[background + channel] > 245
             assert pixels[corner + channel] > 230
@@ -130,40 +132,76 @@ test "video: real ffmpeg plays the clip inside the slot under its cover with aud
 }
 
 @timeout(ms: 60_000)
-test "video: real ffmpeg mutes GIF mode and scales tall cards" {
-    provide { std.sys.Host } {
+test "video: real ffmpeg fits a previewless portrait GIF with non-square pixels and scales tall cards" {
+    provide { std.sys.Host, Draw } {
         if !video_available() { return }
         let temp = std.r#test.TempDir.with_prefix("probe")?
         defer std.r#test.TempDir.close(move temp)?
         let dir = temp.path()
-        let slot = Rect { y: 1000, width: 1080, height: 608 }
-        let frame = video_fixture(dir, 2401, slot)?
-        let result = compose(frame, video_fixture_clip(dir)?, false)?
-        assert result.width == 862 && result.height == 1920
+        let card = video_card()
+        let source = video_fixture_clip(dir, "color=c=red:s=240x320:r=25:d=1,setsar=3/4")?
+        card.post.media[0].animated = true
+        let result = compose(card, Assets { source }, true, live_slot(card)?)?
+        assert result.width < 1080 && result.height == 1920
         let (pixels, info) = video_probe(dir, result)?
         assert pixels.len() == result.width * result.height * 3
+        // A 9:16 clip should reach both sides of the tile and fill it vertically.
+        for x in [result.width/12, result.width*11/12] {
+            for y in [result.height/6, result.height*5/6] {
+                let offset = (y*result.width+x)*3
+                assert pixels[offset] > 200 && pixels[offset+1] < 60
+            }
+        }
         assert !info.contains("Audio:")
     }
 }
 
-test "video: malformed MP4 and timeout are sanitized and both clean up" {
-    provide { std.sys.Host } {
+priv layer ProbeTimeout: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("framecrc") {
+            assert cmd.timeout_ns == 10_000_000_000
+            fail std.sys.IoError { kind: .TimedOut, path: cmd.program.clone() }
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+@timeout(ms: 60_000)
+test "video: a probe timeout falls back to the preview and still encodes" {
+    provide { std.sys.Host, Draw } {
+        if !video_available() { return }
+        let temp = std.r#test.TempDir.with_prefix("probe")?
+        defer std.r#test.TempDir.close(move temp)?
+        let card = video_card()
+        let live = live_slot(card)?
+        let assets = Assets { source: video_fixture_clip(temp.path())? }
+        assets.images.insert("preview", std.sys.Fs.read("tests/art/avatar.png")?)
+        let result = provide { ProbeTimeout } { compose(card, assets, false, live)? }
+        let fallback = render(card, assets.images, false, live)?
+        assert result.height == fallback.height/2*2 && !result.data.is_empty()
+    }
+}
+
+test "video: malformed MP4 and exhausted deadline are sanitized and both clean up" {
+    provide { std.sys.Host, Draw } {
         if !video_available() { return }
         let temp = std.r#test.TempDir.with_prefix("probe")?
         defer std.r#test.TempDir.close(move temp)?
         let dir = temp.path()
-        let frame = video_fixture(dir, 800, video_test_frame().slot)?
+        let card = video_card()
+        let live = live_slot(card)?
         let clip = video_fixture_clip(dir)?
         let before = std.sys.Fs.list(dir)?
         let program = std.sys.which("ffmpeg", .BinaryOnly) ?? ""
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("TMPDIR", dir)
             let invalid = std.bytes.of_str("\0\0\0\x18ftypmp42untrusted metadata")
-            let .Err(bad) = try compose(frame, invalid, true, program) else { assert false; return }
+            let .Err(bad) = try compose(card, Assets { source: invalid }, false, live, program) else { assert false; return }
             assert bad.message == VIDEO_FAILED
             assert std.sys.Fs.list(dir)? == before
-            let .Err(slow) = try compose(frame, clip, true, program, 1) else { assert false; return }
-            assert slow.message == "This video took too long to prepare. Please try again."
+            let .Err(slow) = try compose(card, Assets { source: clip }, false, live, program, 1) else { assert false; return }
+            assert slow.message.contains("video took too long to prepare")
             assert std.sys.Fs.list(dir)? == before
         }
     }

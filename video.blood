@@ -47,6 +47,15 @@ pub fn live_slot(card: Card) -> Slot fails { UserError } {
     slots.live
 }
 
+pub fn selected(card: Card, live: Slot) -> Media {
+    match live.section {
+        "post" => card.post.media[live.index].clone(),
+        "parent" => card.parent.media[live.index].clone(),
+        "quote" => card.quote.media[live.index].clone(),
+        _ => Media {},
+    }
+}
+
 pub fn video_available(ffmpeg: str = "ffmpeg") -> bool needs { std.sys.Env, std.sys.Fs } {
     std.sys.which(ffmpeg, .BinaryOnly).is_some()
 }
@@ -81,6 +90,45 @@ priv fn video_rect(rect: Rect, size: Rect, sx: f64, sy: f64) -> Rect {
     }
 }
 
+priv fn ratio(value: str, separator: str) -> f64 {
+    let parts = value.split_once(separator) ?? return 0.0
+    let a = std.num.parse_u64(parts.before) ?? return 0.0
+    let b = std.num.parse_u64(parts.after) ?? return 0.0
+    if b == 0 { 0.0 } else { a.to_f64() / b.to_f64() }
+}
+
+priv fn display_aspect(header: str) -> f64 {
+    let pixels = 0.0
+    let sar = 0.0
+    for line in header.lines() {
+        if (try line.strip_prefix("#dimensions 0: ")) is .Ok(size) { pixels = ratio(size, "x") }
+        if (try line.strip_prefix("#sar 0: ")) is .Ok(shape) { sar = ratio(shape, "/") }
+    }
+    if sar > 0.0 { pixels * sar } else { pixels }
+}
+
+// Ask the configured ffmpeg for the first decoded frame's dimensions after
+// autorotation. The framecrc header is machine-readable, with no media tags
+// or frame data on stdout. Builds without this muxer still use the preview.
+priv fn clip_aspect(program: str, dir: str, timeout_ms: u64) -> f64
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: program.clone(), cwd: "", env: .Some([]), stdout: .Capture, stderr: .Null,
+        timeout_ns: timeout_ms * 1_000_000,
+        args: [
+            "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-protocol_whitelist", "file", "-f", "mov", "-threads", "1", "-i", "$dir/in.mp4",
+            "-map", "0:v:0", "-frames:v", "1", "-c:v", "wrapped_avframe", "-f", "framecrc", "pipe:1",
+        ],
+    }
+    let output = std.sys.Process.run(cmd) catch {
+        // Only the probe has a 10 s cap. The encoder checks the shared deadline.
+        std.sys.Nonzero { .. } | std.sys.IoError { kind: .TimedOut, .. } => return 0.0,
+        e => fail e,
+    }
+    display_aspect(output.stdout)
+}
+
 // Decode and scale the card only once before looping. The last overlay repeats
 // the transparent cover (including the original grid corners) until the clip ends.
 priv fn video_graph(frame: Frame, size: Rect) -> str {
@@ -89,8 +137,10 @@ priv fn video_graph(frame: Frame, size: Rect) -> str {
     let slot = video_rect(frame.slot, size, sx, sy)
     let graph = "[0:v]scale=${size.width}:${size.height}:flags=lanczos,setsar=1,format=yuv420p,"
     graph.push("loop=loop=-1:size=1:start=0,fps=$VIDEO_FPS[bg];")
-    graph.push("[1:v]fps=$VIDEO_FPS,scale=w=${slot.width}:h=${slot.height}")
-    graph.push(":force_original_aspect_ratio=decrease:flags=bilinear,setsar=1,format=yuv420p[clip];")
+    // Fit the display aspect, not just the coded pixel dimensions. Bound both
+    // axes even when a fallback slot or minimum-width tile doesn't quite fit.
+    graph.push("[1:v:0]fps=$VIDEO_FPS,scale=w='clip(round(${slot.height}*dar),2,${slot.width})'")
+    graph.push(":h='clip(round(${slot.width}/dar),2,${slot.height})':flags=lanczos,setsar=1,format=yuv420p[clip];")
     graph.push("[bg][clip]overlay=x=${slot.x}+(${slot.width}-w)/2:y=${slot.y}+(${slot.height}-h)/2")
     graph.push(":shortest=1:eof_action=endall:format=yuv420[playing];")
     graph.push("[2:v]scale=${slot.width}:${slot.height}:flags=lanczos,format=yuva420p[cov];")
@@ -112,7 +162,7 @@ priv fn video_command(ffmpeg: str, dir: str, graph: str, audio: bool, timeout_ms
         args.push("-an")
     }
     args.append_move([
-        "-c:v", "libx264", "-preset", "veryfast", "-x264-params", "bframes=0", "-crf", "23",
+        "-c:v", "libx264", "-preset", "veryfast", "-x264-params", "bframes=0", "-crf", "20",
         "-maxrate", "4M", "-bufsize", "8M", "-r", "$VIDEO_FPS", "-t", "$VIDEO_SECONDS",
         "-threads", "2", "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4", "$dir/out.mp4",
     ])
@@ -141,23 +191,28 @@ priv fn read_video(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.Io
 
 /// Synchronous: the caller serializes encodes. All I/O and child reaping finish
 /// before the private temporary directory is removed, including on timeout.
-pub fn compose(frame: Frame, source: Vec<u8>, audio: bool = true, ffmpeg: str = "ffmpeg", timeout_ms: u64 = 150_000) -> Video
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { UserError } {
+pub fn compose(card: Card, assets: Assets, dark: bool, live: Slot, ffmpeg: str = "ffmpeg", timeout_ms: u64 = 150_000) -> Video
+    needs { Draw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UserError } {
     let .Some(program) = std.sys.which(ffmpeg, .BinaryOnly) else {
         fail UserError { message: "Video rendering isn’t set up on this bot." }
     }
-    let size = video_size(frame)?
+    let budget = Budget { video: true, deadline: now_ms() + std.num.min(timeout_ms, 150_000) }
     try {
         let temp = std.r#test.TempDir.with_prefix("xtoimage")?
         defer std.r#test.TempDir.close(move temp)?
         let dir = temp.path()
+        std.sys.Fs.write_atomic("$dir/in.mp4", assets.source)?
+        let slot = live.clone()
+        slot.aspect = clip_aspect(program, dir, budget.left(10_000)?)?
+        let frame = render(card, assets.images, dark, slot)?
+        let audio = !selected(card, live).animated
+        let size = video_size(frame)?
         std.sys.Fs.write_atomic("$dir/card.png", frame.png)?
         std.sys.Fs.write_atomic("$dir/cover.png", frame.cover)?
-        std.sys.Fs.write_atomic("$dir/in.mp4", source)?
-        let command = video_command(program, dir, video_graph(frame, size), audio, timeout_ms)
+        let command = video_command(program, dir, video_graph(frame, size), audio, budget.left(150_000)?)
         let _ = std.sys.Process.run(command)?
         let data = read_video("$dir/out.mp4")?
-        Video { data, width: size.width, height: size.height }
+        Video { data, width: size.width, height: size.height, missing_media: frame.missing_media }
     } catch {
         std.sys.IoError { kind: .TimedOut, .. } => fail UserError { message: "This video took too long to prepare. Please try again." },
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail UserError { message: VIDEO_FAILED },

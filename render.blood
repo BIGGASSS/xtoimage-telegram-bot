@@ -500,6 +500,11 @@ priv fn media_cell(mut s: Sheet, r: Rect, item: Media, images: Map<str, Vec<u8>>
     Draw.restore(s.c)
 }
 
+priv fn cell_aspect(p: Post, images: Map<str, Vec<u8>>, section: str, live: Slot, i: u64) -> f64 needs { Draw } {
+    if live.aspect > 0.0 && live.section == section && live.index == i { return live.aspect }
+    aspect(images, p.media[i].url)
+}
+
 priv fn media_grid(mut s: Sheet, p: Post, images: Map<str, Vec<u8>>, section: str, live: Slot, top: u64) -> u64 needs { Draw } fails { UserError } {
     if p.media.is_empty() { return top }
     let style = grid_style(section)
@@ -510,10 +515,10 @@ priv fn media_grid(mut s: Sheet, p: Post, images: Map<str, Vec<u8>>, section: st
     let i: u64 = 0
     while i < count {
         let pair = (count-i)%2 == 0
-        let first = aspect(images, p.media[i].url)
-        let second = if pair { aspect(images, p.media[i+1].url) } else { 0.0 }
-        // If the playing clip has no preview, its aspect is unknown. Keep
-        // the original video slot rather than guessing from its neighbor.
+        let first = cell_aspect(p, images, section, live, i)
+        let second = if pair { cell_aspect(p, images, section, live, i+1) } else { 0.0 }
+        // If neither the clip nor its preview has dimensions, retain the
+        // original slot rather than guessing from its neighbor.
         let previewless = live.section == section && ((live.index == i && first == 0.0)
             || (pair && live.index == i+1 && second == 0.0))
         if previewless { first = 0.0; second = 0.0 }
