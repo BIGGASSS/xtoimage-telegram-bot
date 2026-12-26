@@ -67,6 +67,8 @@ Use plain `KEY=value` assignments for `EnvironmentFile`. Restart the service aft
 
 Send one literal `x.com` or `twitter.com` status URL, including mobile, `www`, `/i/status/` and `/i/web/status/` forms. Cards show the author, avatar, text, timestamp, reply/repost/like counts, up to four photos or video previews, one quote and the direct parent of a reply. A missing attachment becomes a placeholder. Longer threads, polls, articles, link previews and nested quotes aren’t fully reproduced. The caption notes omissions. Posts over 12,000 characters or cards taller than 6,000 px are rejected rather than cropped.
 
+Media rows follow the images’ display aspect ratios, including EXIF rotation. Paired images share a height and divide the row proportionally. Very tall images get a narrower, centered frame. If the card would exceed 6,000 px, the renderer tries smaller rows before rejecting it. For small text in screenshots, use `/file` to avoid Telegram’s photo compression.
+
 `/video` chooses the first playable video or GIF in the main post, then the quote, then the parent. Other clips stay still. The bot prefers the best MP4 up to 2.5 Mbit/s that fits the download budget. Downloads are capped at 40 MB. Videos keep their sound; GIFs are muted. The output is limited to 60 seconds and 1920 px tall. The caption notes trimming when duration metadata is available.
 
 ## Providers and settings
@@ -113,7 +115,7 @@ On a Ryzen 7 7735H running Linux, these were the median times for 20 renders aft
 | Fixture | Before | Blood |
 | --- | ---: | ---: |
 | Text only, dark | 50.1 ms | 6.5 ms |
-| Reply with image, dark | 50.2 ms | 16.5 ms |
-| Images and quote, light | 50.5 ms | 28.2 ms |
+| Reply with image, dark | 50.2 ms | 17.4 ms |
+| Images and quote, light | 50.5 ms | 67.6 ms |
 
-The benchmark starts with the same fictional posts and in-memory PNG artwork and ends with an encoded card. It excludes process startup, disk I/O, network traffic, Telegram delivery and video encoding. Fonts and hardware affect the results.
+The native renderer uses Cairo’s highest-quality downscaling filter for attachments. This costs more CPU on cards with large source images, and the adaptive layout can produce taller cards. The benchmark starts with the same fictional posts and in-memory PNG artwork and ends with an encoded card. It excludes process startup, disk I/O, network traffic, Telegram delivery and video encoding. Fonts and hardware affect the results.
