@@ -1,0 +1,61 @@
+namespace xto
+
+test "post links allow X and Twitter status paths with optional media and tracking" {
+    for url in [
+        "https://x.com/jack/status/20",
+        "http://twitter.com/jack/status/20?s=20",
+        "https://mobile.twitter.com/jack/status/20/photo/1",
+        "https://x.com/i/web/status/20",
+        "https://x.com/i/status/20",
+        "https://www.x.com/jack/status/20#fragment",
+        "HTTPS://MOBILE.X.COM/user_1/status/20/video/4/?lang=en#abc",
+        "https://www.twitter.com/_/status/20/",
+    ] {
+        assert parse_post_url(url)?.id == "20"
+    }
+    assert parse_post_url("http://x.com/i/web/status/20?s=3")?.url == "https://x.com/i/status/20"
+    let link = parse_post_url("https://X.COM/ABC_45678901234/status/99999999999999999999/video/3")?
+    assert link.url == "https://x.com/ABC_45678901234/status/99999999999999999999"
+}
+
+test "post links reject untrusted authorities, malformed paths, escapes and short links" {
+    for url in [
+        "https://x.com.evil.org/jack/status/20",
+        "https://x.com@evil.org/jack/status/20",
+        "https://evil.org@x.com/jack/status/20",
+        "https://127.0.0.1/jack/status/20",
+        "file:///etc/passwd",
+        "https://x.com:443/jack/status/20",
+        "https://x.com/jack",
+        "https://x.com/jack/status/notanumber",
+        "https://x.com/jack/status/20/elsewhere",
+        "https://x.com/../../status/20",
+        "https://x.com/jack/status/20%2f..",
+        "https://x.com\\@evil.org/jack/status/20",
+        "https://t.co/shortlink",
+        "https://x.com//status/20",
+        "https://x.com/1234567890123456/status/20",
+        "https://x.com/café/status/20",
+        "https://x.com/i/web/status",
+        "https://x.com/i/STATUS/20",
+        "https://x.com/i/status/1",
+        "https://x.com/i/status/123456789012345678901",
+        "https://x.com/i/status/20//",
+        "https://x.com/i/status/20/photo/0",
+        "https://x.com/i/status/20/video/5",
+        "https://x.com/i/status/20/photo/11",
+        "https://x.com/i/status/20?\\",
+    ] {
+        assert (try parse_post_url(url)).is_err()
+    }
+}
+
+test "extract exactly one literal URL amidst Unicode, brackets and trailing punctuation" {
+    assert extract_post_link("Please screenshot (https://x.com/jack/status/20).")?.id == "20"
+    assert extract_post_link("🦋<hTTps://X.com/a/status/21>!")?.id == "21"
+    assert extract_post_link("\"https://x.com/a/status/22!?,;')\" done")?.id == "22"
+    for text in ["nothing", "https://x.com/a/status/20 https://x.com/a/status/21", "https://x.com/a/status/20<http://elsewhere>"] {
+        let .Err(err) = try extract_post_link(text) else { assert false; return }
+        assert err.message == "Please send one public X post link at a time."
+    }
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "xto"
+    toolchain: "0.0.23"
+    version: "1.0.0"
+    entry: "xto.main"
+    ffi: Ffi {
+        symbols: ["xto_*"]
+        common: Link {
+            lib_dirs: ["build"]
+            libs: [
+                "xto", "curl", "pangocairo-1.0", "pango-1.0", "cairo", "gobject-2.0",
+                "glib-2.0", "png16", "jpeg", "webpdemux", "webp", "gif",
+            ]
+        }
+    }
+}

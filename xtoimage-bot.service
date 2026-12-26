@@ -1,0 +1,31 @@
+[Unit]
+Description=Public X post cards for Telegram
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/xtoimage-bot.env
+ExecStart=/usr/local/bin/xtoimage-bot
+Restart=on-failure
+RestartSec=10
+# Let the active update finish and remove the video workspace.
+KillMode=mixed
+TimeoutStopSec=5min
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

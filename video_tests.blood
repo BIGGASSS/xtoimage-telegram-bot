@@ -1,0 +1,185 @@
+namespace xto
+
+priv fn video_test_frame(height: u64 = 800) -> Frame {
+    let slot = Rect { x: 100, y: 200, width: 640, height: 360 }
+    Frame { width: 1080, height, png: [], slot }
+}
+
+test "video: first playable slot wins in post, quote, parent order" {
+    let clip = Media { video: true, video_url: "https://video.twimg.com/movie.mp4" }
+    let stuck = Media { video: true }
+    let inner = Post { id: "2", media: [Media {}, clip.clone()] }
+    let card = Card { post: Post { id: "1", media: [Media {}] } }
+    assert video_count(card) == 0
+    let .Err(none) = try live_slot(card) else { assert false; return }
+    assert none.message == "This post has no video or GIF. Send the link without /video to get an image."
+    card.post.media = [stuck.clone()]
+    let .Err(no_url) = try live_slot(card) else { assert false; return }
+    assert no_url.message == "This post’s video can’t be downloaded. Try /image instead."
+    card.parent = inner.clone()
+    assert live_slot(card)? == Slot { section: "parent", index: 1 }
+    card.quote = inner
+    assert live_slot(card)? == Slot { section: "quote", index: 1 }
+    card.post.media = [clip.clone(), stuck]
+    assert live_slot(card)? == Slot { section: "post", index: 0 }
+    assert video_count(card) == 4
+    card.post.media = [Media {}, Media {}, Media {}, Media {}, clip]
+    card.quote.id = ""
+    assert video_count(card) == 1
+    assert live_slot(card)? == Slot { section: "parent", index: 1 }
+}
+
+test "video: ffmpeg only reads local files and scales once before looping" {
+    let frame = video_test_frame(3001)
+    let size = video_size(frame)?
+    let graph = video_graph(frame, size)
+    assert graph.contains("[0:v]scale=690:1920:flags=lanczos")
+    assert graph.contains("loop=loop=-1:size=1:start=0,fps=30[bg]")
+    assert graph.contains("overlay=x=64+(409-w)/2:y=128+(230-h)/2")
+    assert graph.contains("[cov]overlay=x=64:y=128:eof_action=repeat:format=yuv420[out]")
+    let cmd = video_command("ffmpeg", "/private", graph, false, 150_000)
+    assert cmd.env == .Some([])
+    assert cmd.stdout is .Null && cmd.stderr is .Null
+    assert cmd.timeout_ns == 150_000_000_000
+    assert cmd.args.slice(11, 19) == ["-protocol_whitelist", "file", "-f", "mov", "-t", "60", "-i", "/private/in.mp4"]
+    assert cmd.args.contains("-an")
+    let whitelists: u64 = 0
+    for arg in cmd.args {
+        if arg == "-protocol_whitelist" { whitelists += 1 }
+    }
+    assert whitelists == 3
+}
+
+test "video: missing executable is unavailable" {
+    provide { std.sys.Host } {
+        let path = "/missing/xto/ffmpeg"
+        assert !video_available(path)
+        let .Err(error) = try compose(video_test_frame(), [], false, path, 1) else { assert false; return }
+        assert error.message == "Video rendering isn’t set up on this bot."
+    }
+}
+
+priv fn fixture_ffmpeg(move args: Vec<str>) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.env = .Some([])
+    cmd.args = ["-nostdin", "-hide_banner", "-y"]
+    cmd.args.append_move(move args)
+    cmd.timeout_ns = 30_000_000_000
+    std.sys.Process.run(cmd)?
+}
+
+priv fn video_fixture(dir: str, height: u64, slot: Rect) -> Frame
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = fixture_ffmpeg([
+        "-f", "lavfi", "-i", "color=c=white:s=1080x$height,format=rgb24",
+        "-frames:v", "1", "$dir/card.png",
+    ])?
+    let cover_filter = "color=c=white@0.0:s=${slot.width}x${slot.height},format=rgba,drawbox=x=0:y=0:w=16:h=16:color=white@1:t=fill:replace=1"
+    let _ = fixture_ffmpeg(["-f", "lavfi", "-i", cover_filter, "-frames:v", "1", "$dir/cover.png"])?
+    Frame {
+        width: 1080, height, slot,
+        png: std.sys.Fs.read("$dir/card.png")?, cover: std.sys.Fs.read("$dir/cover.png")?,
+    }
+}
+
+priv fn video_fixture_clip(dir: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = fixture_ffmpeg([
+        "-f", "lavfi", "-i", "color=c=red:s=320x180:r=25:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest", "$dir/clip.mp4",
+    ])?
+    std.sys.Fs.read("$dir/clip.mp4")?
+}
+
+// Inspect only locally synthesized media. The production command discards stderr.
+priv fn video_probe(dir: str, result: Video) -> (Vec<u8>, str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.write("$dir/result.mp4", result.data)?
+    let info = fixture_ffmpeg([
+        "-ss", "0.5", "-i", "$dir/result.mp4", "-frames:v", "1", "-f", "rawvideo",
+        "-pix_fmt", "rgb24", "$dir/still.rgb",
+    ])?
+    (std.sys.Fs.read("$dir/still.rgb")?, info.stderr)
+}
+
+@timeout(ms: 60_000)
+test "video: real ffmpeg plays the clip inside the slot under its cover with audio" {
+    provide { std.sys.Host } {
+        if !video_available() { return }
+        let temp = std.r#test.TempDir.with_prefix("probe")?
+        defer std.r#test.TempDir.close(move temp)?
+        let dir = temp.path()
+        let frame = video_fixture(dir, 800, video_test_frame().slot)?
+        let result = compose(frame, video_fixture_clip(dir)?)?
+        assert result.width == 1080 && result.height == 800
+        let (pixels, info) = video_probe(dir, result)?
+        assert pixels.len() == 1080 * 800 * 3
+        let center: u64 = (380 * 1080 + 420) * 3
+        assert pixels[center] > 200 && pixels[center + 1] < 60 && pixels[center + 2] < 60
+        let background: u64 = (20 * 1080 + 20) * 3
+        let corner: u64 = (204 * 1080 + 104) * 3
+        for channel in 0..3 {
+            assert pixels[background + channel] > 245
+            assert pixels[corner + channel] > 230
+        }
+        assert info.contains("Audio: aac") && info.contains("Video: h264")
+        assert info.contains("Duration: 00:00:01.")
+    }
+}
+
+@timeout(ms: 60_000)
+test "video: real ffmpeg mutes GIF mode and scales tall cards" {
+    provide { std.sys.Host } {
+        if !video_available() { return }
+        let temp = std.r#test.TempDir.with_prefix("probe")?
+        defer std.r#test.TempDir.close(move temp)?
+        let dir = temp.path()
+        let slot = Rect { y: 1000, width: 1080, height: 608 }
+        let frame = video_fixture(dir, 2401, slot)?
+        let result = compose(frame, video_fixture_clip(dir)?, false)?
+        assert result.width == 862 && result.height == 1920
+        let (pixels, info) = video_probe(dir, result)?
+        assert pixels.len() == result.width * result.height * 3
+        assert !info.contains("Audio:")
+    }
+}
+
+test "video: malformed MP4 and timeout are sanitized and both clean up" {
+    provide { std.sys.Host } {
+        if !video_available() { return }
+        let temp = std.r#test.TempDir.with_prefix("probe")?
+        defer std.r#test.TempDir.close(move temp)?
+        let dir = temp.path()
+        let frame = video_fixture(dir, 800, video_test_frame().slot)?
+        let clip = video_fixture_clip(dir)?
+        let before = std.sys.Fs.list(dir)?
+        let program = std.sys.which("ffmpeg", .BinaryOnly) ?? ""
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", dir)
+            let invalid = std.bytes.of_str("\0\0\0\x18ftypmp42untrusted metadata")
+            let .Err(bad) = try compose(frame, invalid, true, program) else { assert false; return }
+            assert bad.message == VIDEO_FAILED
+            assert std.sys.Fs.list(dir)? == before
+            let .Err(slow) = try compose(frame, clip, true, program, 1) else { assert false; return }
+            assert slow.message == "This video took too long to prepare. Please try again."
+            assert std.sys.Fs.list(dir)? == before
+        }
+    }
+}
+
+test "video: refuse empty and oversized output before reading" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("limit")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("out.mp4")?
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close(move fd)?
+        let empty = try { let _ = read_video(path)?; "" } catch { UserError { message } => message, e => fail e }
+        assert empty == VIDEO_FAILED
+        std.sys.Fs.truncate(fd, 48_000_001)?
+        let large = try { let _ = read_video(path)?; "" } catch { UserError { message } => message, e => fail e }
+        assert large == "This video is too large to send. Try /image instead."
+    }
+}

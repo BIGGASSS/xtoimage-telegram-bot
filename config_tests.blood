@@ -1,0 +1,72 @@
+namespace xto
+
+test "config defaults to private chats and FxTwitter even with an unused X token" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("TELEGRAM_BOT_TOKEN", " 123:test-token \n")
+        std.sys.Env.Test.set("X_BEARER_TOKEN", "unused")
+        std.sys.Env.Test.set("FFMPEG_EXECUTABLE_PATH", "")
+        let cfg = config()?
+        assert cfg.token == "123:test-token"
+        assert cfg.bearer.is_empty()
+        assert cfg.private_only && cfg.allowed.len() == 0 && !cfg.dark
+        assert cfg.concurrency == 2 && cfg.cooldown == 10
+        assert cfg.ffmpeg == "ffmpeg"
+    }
+}
+
+test "config reads secrets from files and parses all overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.write_text("token", "123:test-token\n")?
+        std.sys.write_text("bearer", " secret \r\n")?
+        std.sys.Env.Test.set("TELEGRAM_BOT_TOKEN_FILE", "token")
+        std.sys.Env.Test.set("X_BEARER_TOKEN_FILE", "bearer")
+        std.sys.Env.Test.set("POST_PROVIDER", "X_API")
+        std.sys.Env.Test.set("ALLOWED_USER_IDS", " 77, ,5,77,")
+        std.sys.Env.Test.set("PRIVATE_CHATS_ONLY", "False")
+        std.sys.Env.Test.set("DEFAULT_THEME", "DARK")
+        std.sys.Env.Test.set("MAX_CONCURRENCY", "4")
+        std.sys.Env.Test.set("USER_COOLDOWN_SECONDS", "3600")
+        std.sys.Env.Test.set("FFMPEG_EXECUTABLE_PATH", "/usr/bin/ffmpeg")
+        let cfg = config()?
+        assert cfg.token == "123:test-token" && cfg.bearer == "secret"
+        assert !cfg.private_only && cfg.dark
+        assert cfg.allowed.len() == 2 && cfg.allowed.contains(77) && cfg.allowed.contains(5)
+        assert cfg.concurrency == 4 && cfg.cooldown == 3600
+        assert cfg.ffmpeg == "/usr/bin/ffmpeg"
+    }
+}
+
+test "config rejects missing or conflicted secrets without echoing values" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert (try config()).is_err()
+        std.sys.Env.Test.set("TELEGRAM_BOT_TOKEN_FILE", "sensitive-path")
+        let .Err(missing) = try config() else { assert false; return }
+        assert missing.message == "Cannot read TELEGRAM_BOT_TOKEN_FILE."
+        std.sys.Env.Test.set("TELEGRAM_BOT_TOKEN", "123:test-token")
+        let .Err(both) = try config() else { assert false; return }
+        assert both.message == "Set only TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN_FILE, not both."
+    }
+}
+
+test "config rejects bad settings and a missing X API credential" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("TELEGRAM_BOT_TOKEN", "123:test-token")
+        for (key, value) in [
+            ("POST_PROVIDER", "unknown"), ("POST_PROVIDER", "x_api"),
+            ("MAX_CONCURRENCY", "20"), ("MAX_CONCURRENCY", "0"),
+            ("USER_COOLDOWN_SECONDS", "0"), ("USER_COOLDOWN_SECONDS", "3601"),
+            ("USER_COOLDOWN_SECONDS", "oops"), ("ALLOWED_USER_IDS", "name"),
+            ("ALLOWED_USER_IDS", "77,-2"), ("ALLOWED_USER_IDS", "0"),
+            ("DEFAULT_THEME", "neon"), ("PRIVATE_CHATS_ONLY", "maybe"),
+        ] {
+            std.sys.Env.Test.set(key, value)
+            assert (try config()).is_err()
+            std.sys.Env.Test.unset(key)
+        }
+        std.sys.Env.Test.set("ALLOWED_USER_IDS", "-1")
+        let .Err(negative) = try config() else { assert false; return }
+        assert negative.message == "ALLOWED_USER_IDS must contain positive Telegram user IDs."
+        std.sys.Env.Test.set_bytes("ALLOWED_USER_IDS", [255])?
+        assert (try config()).is_err()
+    }
+}

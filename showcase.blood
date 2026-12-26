@@ -1,0 +1,32 @@
+namespace xto.examples
+
+/// Offline demo and benchmark entry point. Use the same artwork and output
+/// themes for both. Exclude file I/O, setup, and one warmup from the timings.
+pub fn main() -> u8 {
+    provide { std.sys.Host, xto.Draw } {
+        let images = xto.demo_images() ?? return 1
+        let bench = std.sys.Env.arg(0) == .Some("bench")
+        for name in ["text-only", "image-rich", "reply"] {
+            let card = xto.demo_card(name)
+            let dark = name != "image-rich"
+            let theme = if dark { "dark" } else { "light" }
+            let frame = xto.render(card, images, dark, xto.Slot {}) ?? return 1
+            if bench {
+                let times: Vec<u64> = []
+                for _ in 0..20 {
+                    let start = std.sys.Clock.now()
+                    let result = xto.render(card, images, dark, xto.Slot {}) ?? return 1
+                    times.push((std.sys.Clock.now() - start) / 1000)
+                    if result.png.len() != frame.png.len() { return 1 }
+                }
+                times.sort()
+                std.sys.Stdio.eprintln("$name: median ${(times[9] + times[10]) / 2} µs (${frame.png.len()} bytes)")
+            } else {
+                let path = "docs/examples/$name-$theme.png"
+                std.sys.Fs.write(path, frame.png) ?? return 1
+                std.sys.Stdio.eprintln("$path: ${frame.width}×${frame.height}")
+            }
+        }
+        0
+    }
+}

@@ -1,0 +1,86 @@
+namespace xto
+
+pub struct Request {
+    pub url: str
+    pub bearer: str = ""
+    pub json: str = ""
+    /// Maximum response bytes; partial bodies are discarded on failure.
+    pub limit: u64 = 2000000
+    /// Positive overall timeout, including time waiting for a connection.
+    pub timeout_ms: u64 = 20000
+}
+
+pub struct Response {
+    /// HTTP code, or 0 for transport failure, 1 for timeout, 2 for size limit.
+    pub status: u64
+    pub body: Vec<u8>
+}
+
+@repr(transparent) @derive(Copy)
+priv struct Transfer { priv raw: u64 = 0 }
+
+/// Single-threaded. The native multi handle owns the shared connection pool.
+pub extern service Http {
+    priv fn open(url: std.ffi.CStr, auth: std.ffi.CStr, json: [u8], limit: u64, timeout_ms: u64) -> Option<Transfer> = "xto_http_open";
+    priv fn run(batch: [Transfer]) = "xto_http_run";
+    priv fn add_field(t: Transfer, name: std.ffi.CStr, value: [u8]) -> i32 = "xto_http_add_field";
+    priv fn send_file(t: Transfer, field: std.ffi.CStr, filename: std.ffi.CStr, data: [u8]) = "xto_http_send_file";
+    priv fn body_len(t: Transfer) -> u64 = "xto_http_body_len";
+    priv fn finish(t: Transfer, mut dest: [u8]) -> u64 = "xto_http_finish";
+}
+
+priv fn http_header_part(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.Malformed } {
+    if s.contains("\r") || s.contains("\n") { fail std.Malformed { at: 0 } }
+    std.ffi.CStr.from_str(s)?
+}
+
+priv fn http_open(req: Request, json: str) -> Transfer needs { Http } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let url = std.ffi.CStr.from_str(req.url)?
+        let auth = if req.bearer.is_empty() { c"" } else { http_header_part("Authorization: Bearer ${req.bearer}")? }
+        Http.open(url, auth, json, req.limit, req.timeout_ms) ?? Transfer {}
+    }
+}
+
+// Zero is a placeholder for failed setup; never pass it as a non-null FFI handle.
+priv fn http_finish(t: Transfer) -> Response needs { Http } {
+    if t.raw == 0 { return Response { status: 0, body: [] } }
+    let body: Vec<u8> = Vec.filled(Http.body_len(t), 0)
+    let status = Http.finish(t, mut body)
+    Response { status, body }
+}
+
+/// GET unless `json` is nonempty, in which case POST it as application/json.
+pub fn request(req: Request) -> Response needs { Http } {
+    let t = http_open(req, req.json) ?? Transfer {}
+    Http.run([t])
+    http_finish(t)
+}
+
+/// Execute concurrently but collect in input order, including failures.
+pub fn download_all(reqs: Vec<Request>) -> Vec<Response> needs { Http } {
+    let batch: Vec<Transfer> = Vec.with_capacity(reqs.len())
+    for req in reqs { batch.push(http_open(req, req.json) ?? Transfer {}) }
+    Http.run(batch)
+    let responses: Vec<Response> = Vec.with_capacity(batch.len())
+    for t in batch { responses.push(http_finish(t)) }
+    responses
+}
+
+/// POST text fields and one borrowed file as multipart/form-data instead of JSON.
+pub fn upload(req: Request, fields: Map<str,str>, field: str, filename: str, data: Vec<u8>) -> Response needs { Http } {
+    let t = http_open(req, "") ?? Transfer {}
+    if t.raw != 0 {
+        provide { std.mem.Arena } {
+            let part = http_header_part(field) ?? return http_finish(t)
+            let file = http_header_part(filename) ?? return http_finish(t)
+            for key in fields.keys_view() {
+                let name = http_header_part(key) ?? return http_finish(t)
+                let .Some(value) = fields.get_view(key) else { return http_finish(t) }
+                if Http.add_field(t, name, value) == 0 { return http_finish(t) }
+            }
+            Http.send_file(t, part, file, data)
+        }
+    }
+    http_finish(t)
+}

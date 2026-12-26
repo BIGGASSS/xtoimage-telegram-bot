@@ -1,0 +1,393 @@
+namespace xto
+
+// No network: check the entire wire request, including the absence of a token
+// on both Fx lookups. A parent response is only legal on the second call.
+priv layer ProviderFixture(id: str, token: str, body: str, parent: str): ProviderApi {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn get(url: str, bearer: str) -> str fails { UserError } {
+        let call = calls.fetch_add(1, .Relaxed)
+        assert bearer == token
+        if call == 0 {
+            assert !body.is_empty()
+            if token.is_empty() {
+                assert url == "https://api.fxtwitter.com/2/status/$id"
+            } else {
+                let expected = "https://api.x.com/2/tweets/$id"
+                expected.push("?post.fields=created_at,public_metrics,attachments,note_post,article,withheld")
+                expected.push("&expansions=author_id,attachments.media_keys,referenced_posts,in_reply_to_user_id")
+                expected.push("&user.fields=name,username,profile_image_url,protected")
+                expected.push("&media.fields=type,url,preview_image_url,alt_text,variants,duration_ms")
+                assert url == expected.replace(",", "%2C")
+            }
+            if body == "transport error" { fail UserError { message: "offline" } }
+            return body.clone()
+        }
+        assert call == 1 && token.is_empty() && !parent.is_empty()
+        assert url == "https://api.fxtwitter.com/2/status/19"
+        if parent == "transport error" { fail UserError { message: "offline" } }
+        parent.clone()
+    }
+}
+
+priv fn provider_fixture(body: str, token: str) -> Card fails { UserError } {
+    provide { ProviderFixture("20", token, body, "") } { fetch_post("20", token)? }
+}
+
+priv fn provider_failure(body: str, token: str) -> str {
+    let result = try provider_fixture(body, token)
+    let .Err(e) = result else { return "" }
+    e.message
+}
+
+priv fn fx_fixture(status_fields: str) -> str {
+    """
+    {"code":200,"status":{"type":"status","id":"20",
+      "author":{"name":"Alice","screen_name":"a_1","avatar_url":"https://pbs.twimg.com/a.jpg"},
+      $status_fields}}
+    """
+}
+
+priv fn fx_media_fixture(items: str) -> Post fails { UserError } {
+    let body = fx_fixture("\"media\":{\"all\":[$items]}")
+    let card = provider_fixture(body, "")?
+    card.post
+}
+
+test "Fx public fixtures use display text and canonical identity" {
+    provide { std.sys.Host } {
+        let jack = std.sys.Fs.read_text("tests/fixtures/fx_jack.json")?
+        let card = provider_fixture(jack.replace("https://x.com/jack/status/20", "https://evil.example/"), "")?
+        assert card.post.id == "20" && card.post.author_handle == "jack"
+        assert card.post.url == "https://x.com/jack/status/20"
+        assert card.post.text == "just setting up my twttr"
+        assert card.post.created_at == "Tue Mar 21 20:50:14 +0000 2006"
+        assert card.post.reposts == .Some(124658)
+        assert card.post.likes == .Some(309013) && card.post.replies == .Some(18065)
+        assert card.parent.id.is_empty() && card.quote.id.is_empty() && card.post.warnings.is_empty()
+        let body = std.sys.Fs.read_text("tests/fixtures/fx_photo.json")?
+        let id = "463440424141459456"
+        provide { ProviderFixture(id, "", body, "") } {
+            let photo = fetch_post(id, "")?
+            assert photo.post.text == "Sunsets don't get much better than this one over @GrandTetonNPS. #nature #sunset"
+            assert photo.post.media.len() == 1 && !photo.post.media[0].video
+            assert photo.post.media[0].url == "https://pbs.twimg.com/media/Bm54nBCCYAACwBi.jpg?name=orig"
+        }
+        let missing = std.sys.Fs.read_text("tests/fixtures/fx_not_found.json")?
+        assert provider_failure(missing, "").contains("unavailable, deleted, or private")
+    }
+}
+
+test "provider rejects invalid IDs and tokens before any request" {
+    provide { ProviderFixture("", "", "", "") } {
+        let invalid: Vec<str> = ["", "0", "00", "01", "../20", "20?x=y", "２0", "20\n", "999999999999999999999"]
+        for id in invalid {
+            assert (try fetch_post(id, "")) is .Err(_)
+            assert (try fetch_post(id, "token")) is .Err(_)
+        }
+        assert (try fetch_post("20", "a b")) is .Err(_)
+        assert (try fetch_post("20", "a\nb")) is .Err(_)
+    }
+}
+
+test "provider error messages never include payloads or secrets" {
+    let bad_json: Vec<str> = ["not json", "{\"code\":", "[]", "null", "{}extra", "{}{}"]
+    for body in bad_json {
+        assert provider_failure(body, "") == "The post provider returned an unreadable response."
+    }
+    let malformed: Vec<str> = ["{}", r#"{"code":200}"#, r#"{"code":"200"}"#, r#"{"code":200,"status":7}"#,
+        r#"{"code":true}"#, r#"{"code":200.0}"#, r#"{"code":2e2}"#]
+    for body in malformed { assert provider_failure(body, "").contains("incomplete or invalid") }
+    let codes: Vec<str> = ["401", "403", "404", "429", "500"]
+    for code in codes {
+        let error = provider_failure("{\"code\":$code,\"message\":\"private detail\"}", "")
+        assert !error.contains("private detail")
+        if code == "429" { assert error.contains("rate limited") }
+        else if code == "500" { assert error.contains("temporarily unavailable") }
+        else { assert error.contains("unavailable, deleted, or private") }
+    }
+    assert provider_failure(r#"{"errors":[{"detail":"private detail"}]}"#, "token") == "This post is unavailable, deleted, or private. Only public posts are supported."
+    assert provider_failure("transport error", "token") == "offline"
+    assert provider_failure("transport error", "") == "offline"
+    assert provider_failure(std.text.repeat("x", 2_000_001), "").contains("too large")
+}
+
+test "Fx enforces shape, identity, privacy and exact integer counters" {
+    let valid = fx_fixture(r#""text":"public""#)
+    let invalid: Vec<str> = [
+        valid.replace("\"20\"", "\"21\""), valid.replace("\"20\"", "20"),
+        valid.replace("a_1", "bad/path"), valid.replace("a_1", "á"), valid.replace("Alice", "　"),
+        valid.replace("Alice", std.text.repeat("a", 257)), valid.replace("a_1", std.text.repeat("a", 16)),
+        valid.replace("\"name\"", "\"protected\":null,\"name\""),
+        valid.replace("\"name\"", "\"protected\":1,\"name\""),
+        fx_fixture(r#""text":"""#), fx_fixture(r#""text":false"#), fx_fixture(r#""text":"x","raw_text":1"#),
+        fx_fixture(r#""media":{"all":[null]}"#), fx_fixture(r#""text":"x","media":{"videos":false}"#),
+        fx_fixture(r#""text":"x","likes":true"#), fx_fixture(r#""text":"x","reposts":1.0"#),
+        fx_fixture(r#""text":"x","replies":-1"#), fx_fixture(r#""text":"x","likes":9223372036854775808"#),
+    ]
+    for body in invalid { assert !provider_failure(body, "").is_empty() }
+    let private_post = valid.replace("\"name\"", "\"protected\":true,\"name\"")
+    assert provider_failure(private_post, "").contains("private")
+    assert provider_failure(fx_fixture(r#""text":"x","withheld":{"country":"GB"}"#), "").contains("private")
+    let limits = fx_fixture(r#""text":"x","likes":9223372036854775807,"replies":0,"reposts":null"#)
+    let card = provider_fixture(limits, "")?
+    assert card.post.likes == .Some(9223372036854775807) && card.post.replies == .Some(0)
+    assert card.post.reposts.is_none()
+}
+
+test "Fx display text falls back only when absent and counts Unicode scalars" {
+    let fields = r#""text":"","raw_text":{"text":"hidden"},"media":{"photos":[{"type":"photo","url":"https://pbs.twimg.com/p"}]}"#
+    let empty = provider_fixture(fx_fixture(fields), "")?
+    assert empty.post.text == "" && empty.post.media.len() == 1
+    let raw = r#""raw_text":{"text":"Read https://example.com\n\nAlso https://t.co/authored"}"#
+    let fallback = provider_fixture(fx_fixture(raw), "")?
+    assert fallback.post.text == "Read https://example.com\n\nAlso https://t.co/authored"
+    let text = std.text.repeat("🐦", 12_000)
+    let full = provider_fixture(fx_fixture("\"text\":\"$text\""), "")?
+    assert full.post.text == text
+    assert provider_failure(fx_fixture("\"text\":\"$text!\""), "").contains("not truncated")
+    assert provider_failure(fx_fixture("\"raw_text\":{\"text\":\"$text!\"}"), "").contains("not truncated")
+}
+
+test "Fx renders one quote, warns about missing context and unsupported features" {
+    let body = fx_fixture("""
+        "text":"main","article":{},"poll":{},"media":{"external":{}},"replying_to":"jack",
+        "quote":{"type":"status","id":"21","author":{"name":"Q","username":"q"},
+          "text":"visible","raw_text":{"text":"hidden"},"quote":{"type":"tombstone"},
+          "media":{"all":[{"type":"photo","url":"https://pbs.twimg.com/q.jpg"}]}}
+        """)
+    let card = provider_fixture(body, "")?
+    assert card.quote.id == "21" && card.quote.text == "visible" && card.quote.media.len() == 1
+    assert card.quote.warnings[0].contains("nested quoted post") && card.quote.warnings[1].contains("profile picture")
+    assert card.post.warnings.len() == 4
+    assert card.post.warnings[0].contains("poll") && card.post.warnings[1].contains("article")
+    assert card.post.warnings[2].contains("conversation") && card.post.warnings[3].contains("external media")
+    let hidden = fx_fixture(r#""text":"main","quote":{"type":"tombstone"}"#)
+    let missing = provider_fixture(hidden.replace("\"code\"", "\"thread\":[1],\"code\""), "")?
+    assert missing.quote.id.is_empty() && missing.post.warnings[0].contains("quoted post is unavailable")
+    assert missing.post.warnings[1].contains("conversation")
+}
+
+priv fn fx_reply_fixture(fields: str, parent: str) -> Card fails { UserError } {
+    let body = fx_fixture("\"text\":\"reply\",$fields")
+    provide { ProviderFixture("20", "", body, parent) } { fetch_post("20", "")? }
+}
+
+test "Fx fetches the parent once for current and legacy replies" {
+    let parent = fx_fixture(r#""text":"question","replying_to":{"status":"18"},"quote":{}"#).replace("\"20\"", "\"19\"")
+    let modern = r#""replying_to":{"screen_name":"alice","status":"19"}"#
+    let legacy = r#""replying_to":"alice","replying_to_status":"19""#
+    let shapes: Vec<str> = [modern.clone(), legacy]
+    for fields in shapes {
+        let card = fx_reply_fixture(fields, parent)?
+        assert card.parent.id == "19" && card.parent.text == "question" && card.post.warnings.is_empty()
+        assert card.parent.warnings == ["Earlier posts in this conversation are not shown.", "Its quoted post is not shown."]
+    }
+    let thread = fx_reply_fixture("$modern,\"thread\":[1]", parent)?
+    assert thread.parent.id == "19" && thread.post.warnings[0].contains("conversation")
+}
+
+test "Fx parent failures never block the reply or trigger unsafe retries" {
+    let broken: Vec<str> = ["transport error", "not json", r#"{"code":429}"#, r#"{"code":404}"#,
+        r#"{"code":200,"status":{"type":"tombstone"}}"#, fx_fixture(r#""text":"wrong id""#)]
+    for parent in broken {
+        let card = fx_reply_fixture(r#""replying_to":{"status":"19"}"#, parent)?
+        assert card.parent.id.is_empty() && card.post.id == "20"
+        assert card.post.warnings.len() == 1 && card.post.warnings[0].contains("replies to is unavailable")
+    }
+    let invalid: Vec<str> = ["20", "../19", "0"]
+    for id in invalid {
+        let card = fx_reply_fixture("\"replying_to_status\":\"$id\"", "")?
+        assert card.parent.id.is_empty() && card.post.warnings[0].contains("replies to is unavailable")
+    }
+}
+
+test "Fx media keeps first four positions, deduplicates warnings and validates image authorities" {
+    let post = fx_media_fixture("""
+        {"type":"video","thumbnail_url":"https://pbs.twimg.com/preview.jpg"},
+        {"type":"photo","url":"http://127.0.0.1/private"},
+        {"type":"photo","url":"https://pbs.twimg.com@evil.example/a"},
+        {"type":"photo","url":"https://PBS.TWIMG.COM:443/p.jpg?size=large","altText":"sunset"},
+        {"type":"photo","url":"https://pbs.twimg.com/fifth.jpg"}
+        """)?
+    assert post.media.len() == 2 && post.media[0].video && post.media[0].video_url.is_empty()
+    assert post.media[1].alt_text == "sunset" && !post.media[1].video
+    assert post.warnings.len() == 3 && post.warnings[0].contains("first four")
+    assert post.warnings[1] == STILL_PREVIEWS && post.warnings[2].contains("photo attachment")
+    let skipped = fx_media_fixture("""
+        {"type":"photo","url":"https://pbs.twimg.com:8443/no"},
+        {"type":"photo","url":"https://pbs.twimg.com.evil.com/no"},
+        {"type":"photo","url":"https://pbs.twimg.com/no#frag"},{"type":"other"}
+        """)?
+    assert skipped.media.is_empty() && skipped.warnings.len() == 2 && skipped.warnings[1].contains("unsupported")
+    let items = std.text.repeat("{},", 128)
+    assert (try fx_media_fixture("$items{}")) is .Err(_)
+    assert (try fx_media_fixture(r#"{"type":"photo","url":7}"#)) is .Err(_)
+    let long = std.text.repeat("a", 2049)
+    assert (try fx_media_fixture("{\"type\":\"photo\",\"url\":\"$long\"}")) is .Err(_)
+    assert (try fx_media_fixture("{\"type\":\"video\",\"altText\":\"$long\"}")) is .Err(_)
+}
+
+test "Fx combines legacy photo and video lists only when all is absent" {
+    let media = """
+        "media":{"photos":[{"type":"photo","url":"https://pbs.twimg.com/p.jpg"}],
+                 "videos":[{"type":"gif","url":"https://video.twimg.com/v.mp4"}]}
+        """
+    let combined = provider_fixture(fx_fixture(media), "")?
+    assert combined.post.media.len() == 2 && !combined.post.media[0].video && combined.post.media[1].animated
+    let empty = provider_fixture(fx_fixture(media.replace("\"photos\"", "\"all\":null,\"photos\"")), "")?
+    assert empty.post.media.is_empty()
+}
+
+test "Fx video chooses H264 within both budgets and keeps playable clips without a preview" {
+    let item = """
+        {"type":"video","duration":30.5,"url":"https://video.twimg.com/direct.mp4","formats":[
+          {"container":"m3u8","url":"https://video.twimg.com/playlist.mp4","bitrate":2400000},
+          {"container":"mp4","codec":"h264","url":"https://video.twimg.com/low.mp4","bitrate":256000},
+          {"container":"mp4","codec":"h264","url":"https://video.twimg.com/mid.mp4","bitrate":2176000},
+          {"url":"https://video.twimg.com/hi.mp4","bitrate":10368000},
+          {"codec":"hevc","url":"https://video.twimg.com/hevc.mp4","bitrate":2500000}]}
+        """
+    let post = fx_media_fixture(item)?
+    assert post.media.len() == 1 && post.media[0].url.is_empty()
+    assert post.media[0].video_url == "https://video.twimg.com/mid.mp4"
+    assert post.media[0].duration == 30.5 && !post.media[0].animated
+    assert post.warnings[0].contains("no usable still preview") && post.warnings[1] == STILL_PREVIEWS
+    let long = fx_media_fixture(item.replace("30.5", "600"))?
+    assert long.media[0].video_url == "https://video.twimg.com/low.mp4"
+    let all_over = fx_media_fixture(item.replace("30.5", "6000"))?
+    assert all_over.media[0].video_url == "https://video.twimg.com/low.mp4"
+    let tie = fx_media_fixture(item.replace("256000", "2176000"))?
+    assert tie.media[0].video_url == "https://video.twimg.com/mid.mp4"
+}
+
+test "Fx video supports legacy variants and GIFs, tolerates bad optional metadata and caps scans" {
+    let padding = std.text.repeat("null,", 64)
+    let post = fx_media_fixture("""
+        {"type":"gif","url":"https://video.twimg.com/a.MP4?tag=123"},
+        {"type":"video","formats":null,"variants":[false,
+          {"content_type":"video/mp4","bitrate":832000,"url":"https://video.twimg.com/v.mp4"}]},
+        {"type":"video","duration":"long","formats":"bad","variants":{},"thumbnail_url":"https://pbs.twimg.com/p"},
+        {"type":"video","url":"https://video.twimg.com/fallback.mp4","formats":[$padding{"url":"https://video.twimg.com/late.mp4"}]}
+        """)?
+    assert post.media.len() == 4 && post.media[0].animated
+    assert post.media[0].video_url == "https://video.twimg.com/a.MP4?tag=123"
+    assert post.media[1].video_url == "https://video.twimg.com/v.mp4"
+    assert post.media[2].duration == 0.0 && post.media[2].video_url.is_empty()
+    assert post.media[3].video_url == "https://video.twimg.com/fallback.mp4"
+    assert post.warnings.len() == 2
+}
+
+test "unsafe MP4 URLs are dropped from direct links and formats" {
+    let bad: Vec<str> = ["http://video.twimg.com/a.mp4", "https://video.twimg.com.evil.example/a.mp4",
+        "https://user@video.twimg.com/a.mp4", "https://video.twimg.com:443/a.mp4", "https://video.twimg.com:8443/a.mp4",
+        "https://video.twimg.com/a.m3u8", "https://pbs.twimg.com/a.mp4", "https://video.twimg.com/a.mp4#x",
+        "https://video.twimg.com/a b.mp4", "https://video.twimg.com/a\\b.mp4", "https://video.twimg.com/a?file=b.mp4",
+        "https://video.twimg.com/a\nb.mp4"]
+    for value in bad {
+        let url = std.json.encode(value)
+        let post = fx_media_fixture("""
+            {"type":"video","thumbnail_url":"https://pbs.twimg.com/a.jpg","url":$url,"formats":[{"url":$url}]}
+            """)?
+        assert post.media.len() == 1 && post.media[0].video_url.is_empty()
+    }
+}
+
+priv fn x_fixture() -> str {
+    """
+    {"data":{"id":"20","author_id":"12","text":"short","note_post":{"text":"Full, unmodified long-form post"},
+      "created_at":"2006-03-21T20:50:14Z","public_metrics":{"like_count":2,"repost_count":3,"reply_count":4},
+      "attachments":{"media_keys":["media1"],"poll_ids":["poll1"]},"article_title":"More",
+      "referenced_posts":[{"type":"replied_to","id":"19"},{"type":"quoted","id":"21"}]},
+     "includes":{
+      "users":[{"id":"12","name":"Fixture Author","username":"fixture_author","protected":false,
+                "profile_image_url":"https://pbs.twimg.com/profile_images/test.jpg"},
+               {"id":"13","name":"Parent Author","username":"parent_author"}],
+      "media":[{"media_key":"media1","type":"video","preview_image_url":"https://pbs.twimg.com/media/test.jpg",
+                "duration_ms":12000,"alt_text":"A clip","variants":[
+                 {"content_type":"application/x-mpegURL","url":"https://video.twimg.com/list.m3u8"},
+                 {"content_type":"video/mp4","bit_rate":2176000,"url":"https://video.twimg.com/b.mp4"},
+                 {"content_type":"video/mp4","bit_rate":832000,"url":"https://video.twimg.com/z.mp4"}]}],
+      "posts":[{"id":"21","author_id":"12","text":"Quoted fixture post"},
+               {"id":"19","author_id":"13","text":"The original question",
+                "referenced_posts":[{"type":"replied_to","id":"18"},{"type":"quoted","id":"21"}]}]}}
+    """
+}
+
+test "X current and legacy expansions provide quote, parent, video, metrics, and long-form text" {
+    let current = x_fixture()
+    let legacy = current.replace("posts", "tweets").replace("note_post", "note_tweet").replace("repost_count", "retweet_count")
+    let payloads: Vec<str> = [current, legacy]
+    for body in payloads {
+        let card = provider_fixture(body, "local-test-token")?
+        assert card.post.id == "20" && card.post.text == "Full, unmodified long-form post"
+        assert card.post.url == "https://x.com/fixture_author/status/20"
+        assert card.post.likes == .Some(2) && card.post.reposts == .Some(3) && card.post.replies == .Some(4)
+        assert card.post.created_at == "2006-03-21T20:50:14Z"
+        assert card.post.media.len() == 1 && card.post.media[0].video && !card.post.media[0].animated
+        assert card.post.media[0].duration == 12.0 && card.post.media[0].alt_text == "A clip"
+        assert card.post.media[0].video_url == "https://video.twimg.com/b.mp4"
+        assert card.post.warnings.len() == 3 && card.post.warnings[0] == STILL_PREVIEWS
+        assert card.post.warnings[1].contains("poll") && card.post.warnings[2].contains("article")
+        assert card.quote.id == "21" && card.quote.text == "Quoted fixture post"
+        assert card.parent.id == "19" && card.parent.author_handle == "parent_author"
+        assert card.parent.text == "The original question" && card.parent.warnings[0].contains("Earlier posts")
+        assert card.parent.warnings[1] == "Its quoted post is not shown."
+    }
+    let gif = provider_fixture(x_fixture().replace("\"video\"", "\"animated_gif\""), "token")?
+    assert gif.post.media[0].animated
+}
+
+test "X distinguishes null from absent current fields and tolerates missing expansions" {
+    let body = """
+        {"data":{"id":"20","author_id":"1","text":"display","note_post":null,"note_tweet":{"text":"ignored"},
+           "public_metrics":{"repost_count":null,"retweet_count":123},
+           "referenced_posts":[{"type":"quoted","id":"42"},{"type":"reposted"},{"type":"retweeted"}]},
+         "includes":{"users":[{"id":"1","name":"Account","username":"user"}]}}
+        """
+    let card = provider_fixture(body, "token")?
+    assert card.post.text == "display" && card.post.reposts.is_none()
+    assert card.quote.id.is_empty() && card.post.warnings.len() == 3
+    assert card.post.warnings[0].contains("quoted post is unavailable")
+    assert card.post.warnings[1].contains("conversation") && card.post.warnings[2].contains("profile picture")
+}
+
+test "X enforces strict shape, privacy, text caps, and nonduplicated indexes" {
+    let body = x_fixture()
+    let invalid: Vec<str> = [
+        body.replace("\"20\"", "\"25\""), body.replace("false", "true"),
+        body.replace("Full, unmodified long-form post", std.text.repeat("a", 12_001)),
+        body.replace("\"author_id\":\"12\"", "\"author_id\":\"99\""),
+        body.replace("\"note_post\"", "\"note_post\":7,\"unused\""),
+        body.replace("\"users\":[", "\"users\":[{\"id\":\"12\"},"),
+        body.replace("\"media\":[", "\"media\":[{\"media_key\":\"media1\"},"),
+        body.replace("\"posts\":[", "\"posts\":[{\"id\":\"21\"},"),
+        body.replace("\"media_keys\":[\"media1\"]", "\"media_keys\":[\" \"]"),
+        body.replace("\"like_count\":2", "\"like_count\":true"),
+        r#"{"data":"invalid"}"#,
+    ]
+    for payload in invalid {
+        let message = provider_failure(payload, "local-test-token")
+        assert !message.is_empty() && !message.contains("local-test-token")
+    }
+}
+
+test "X degrades inaccessible context independently without fabricating posts" {
+    let body = x_fixture()
+    let broken: Vec<str> = [
+        body.replace(r#""replied_to","id":"19""#, r#""replied_to","id":"20""#),
+        body.replace(r#""replied_to","id":"19""#, r#""replied_to","id":"404""#),
+        body.replace(r#""author_id":"13""#, r#""author_id":"missing""#),
+        body.replace(r#""name":"Parent Author""#, r#""protected":true,"name":"Parent Author""#),
+    ]
+    for payload in broken {
+        let card = provider_fixture(payload, "token")?
+        assert card.parent.id.is_empty() && card.quote.id == "21" && card.post.id == "20"
+        assert card.post.warnings[3].contains("replies to is unavailable")
+    }
+    let missing = body.replace(r#""quoted","id":"21""#, r#""quoted","id":"999""#).replace(r#"["media1"]"#, r#"["missing"]"#)
+    let card = provider_fixture(missing, "token")?
+    assert card.quote.id.is_empty() && card.parent.id == "19" && card.post.media.is_empty()
+    assert card.post.warnings[0] == "A media attachment is unavailable."
+    assert card.post.warnings[3].contains("quoted post is unavailable")
+}

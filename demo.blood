@@ -1,0 +1,70 @@
+namespace xto
+
+// Fictional posts. Image URLs are keys in the offline artwork map, never fetched.
+priv fn notes(id: str, text: str, created_at: str) -> Post {
+    Post {
+        id: id.clone(),
+        url: "https://x.com/demo_notes/status/$id",
+        author_name: "Studio Notes · demo",
+        author_handle: "demo_notes",
+        text: text.clone(),
+        created_at: created_at.clone(),
+        avatar_url: "notes",
+    }
+}
+
+pub fn demo_card(name: str) -> Card {
+    if name == "text-only" {
+        let post = notes(
+            "3",
+            "Good ideas need a little breathing room.\n\nWrite it down. Take a walk. Come back with fresh eyes.\n\nSmall steps count.\n小さな一歩。 Un paso a la vez. خطوة بخطوة",
+            "2026-10-02T19:08:00Z",
+        )
+        post.likes = .Some(42)
+        post.replies = .Some(0)
+        return Card { post: post }
+    }
+    let first = Media { url: "first", alt_text: "Green and terracotta abstract test artwork" }
+    if name == "reply" {
+        return Card {
+            post: Post {
+                id: "5",
+                url: "https://x.com/demo_author/status/5",
+                author_name: "Maya Chen · demo",
+                author_handle: "demo_author",
+                text: "A little poster for the studio wall. 🌱",
+                created_at: "2026-10-02T18:02:00Z",
+                avatar_url: "avatar",
+                media: [first],
+                likes: .Some(318),
+                reposts: .Some(12),
+                replies: .Some(5),
+            },
+            parent: notes("4", "What is one small thing you made this week?", "2026-10-02T17:40:00Z"),
+        }
+    }
+    Card {
+        post: Post {
+            id: "1",
+            url: "https://x.com/demo_author/status/1",
+            author_name: "Maya Chen · demo",
+            author_handle: "demo_author",
+            text: "A tiny weekend project, finally out in the world.\n\nA place for slower ideas, brighter colors, and a little room to grow. 🌱",
+            created_at: "2026-10-02T18:24:00Z",
+            avatar_url: "avatar",
+            media: [first, Media { url: "second", video: true, alt_text: "Violet and coral abstract test artwork" }],
+            likes: .Some(1284),
+            reposts: .Some(86),
+            replies: .Some(24),
+        },
+        quote: notes("2", "Make a little room for the things you want to make.", "2026-09-30T15:30:00Z"),
+    }
+}
+
+pub fn demo_images() -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let images: Map<str, Vec<u8>> = Map.new()
+    for name in ["avatar", "first", "second", "notes"] {
+        images.insert(name.clone(), std.sys.Fs.read("tests/art/$name.png")?)
+    }
+    images
+}

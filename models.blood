@@ -1,0 +1,64 @@
+namespace xto
+
+/// Only static or locally constructed, user-facing messages may cross this boundary.
+pub struct UserError { pub message: str }
+
+pub struct Media {
+    pub url: str = ""
+    pub video: bool = false
+    pub alt_text: str = ""
+    pub video_url: str = ""
+    pub animated: bool = false
+    pub duration: f64 = 0.0
+}
+
+pub struct Post {
+    pub id: str = ""
+    pub url: str = ""
+    pub author_name: str = ""
+    pub author_handle: str = ""
+    pub text: str = ""
+    pub created_at: str = ""
+    pub avatar_url: str = ""
+    pub media: Vec<Media> = []
+    pub likes: Option<u64> = .None
+    pub reposts: Option<u64> = .None
+    pub replies: Option<u64> = .None
+    pub warnings: Vec<str> = []
+}
+
+/// Exactly one level of context. An empty id denotes an absent quote or parent.
+pub struct Card {
+    pub post: Post
+    pub quote: Post = Post {}
+    pub parent: Post = Post {}
+}
+
+@derive(Eq)
+pub struct Slot {
+    pub section: str = ""
+    pub index: u64 = 0
+}
+
+@derive(Copy)
+pub struct Rect {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+pub struct Frame {
+    pub png: Vec<u8>
+    pub width: u64
+    pub height: u64
+    pub slot: Rect = Rect {}
+    pub cover: Vec<u8> = []
+    pub missing_media: bool = false
+}
+
+pub struct Video {
+    pub data: Vec<u8>
+    pub width: u64
+    pub height: u64
+}

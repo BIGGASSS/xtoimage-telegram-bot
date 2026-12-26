@@ -1,0 +1,180 @@
+namespace xto
+
+priv const COMMANDS: str = """
+    {"commands":[
+      {"command":"image","description":"Turn a public X post link into a photo"},
+      {"command":"file","description":"Get the original PNG file"},
+      {"command":"video","description":"Play a post's video or GIF inside its card"},
+      {"command":"theme","description":"Choose light or dark"},
+      {"command":"help","description":"Show help"},
+      {"command":"privacy","description":"Data handling and providers"},
+      {"command":"id","description":"Show your Telegram user ID"}
+    ]}
+    """
+
+priv const API_ERROR: str = "Telegram request failed. Check credentials, webhook and network configuration."
+
+pub struct Message {
+    pub update_id: u64
+    pub user: u64
+    pub chat: i64
+    pub private_chat: bool
+    pub id: u64
+    pub thread: u64 = 0
+    pub text: str
+}
+
+priv fn read_message(update: std.json.DocNode, update_id: u64) -> Option<Message> {
+    let msg = update.get("message") ?? return .None
+    let sender = msg.get("from") ?? return .None
+    if sender.get("is_bot") is .Some(flag) && (flag.as_bool() ?? true) { return .None }
+    let chat = msg.get("chat") ?? return .None
+    let kind = chat.get("type") ?? return .None
+    let user = sender.get("id") ?? return .None
+    let chat_id = chat.get("id") ?? return .None
+    let id = msg.get("message_id") ?? return .None
+    let text = msg.get("text") ?? return .None
+    // Ordinary supergroup replies can also have a thread id, but Telegram
+    // accepts it as a send destination only for actual forum topics.
+    let topic = if msg.get("is_topic_message") is .Some(flag) { flag.as_bool() ?? false } else { false }
+    let thread = if topic && msg.get("message_thread_id") is .Some(t) { t.as_u64() ?? 0 } else { 0 }
+    .Some(Message {
+        update_id,
+        user: user.as_u64() ?? return .None,
+        chat: chat_id.as_i64() ?? return .None,
+        private_chat: kind.as_str() == .Some("private"),
+        id: id.as_u64() ?? return .None,
+        thread,
+        text: text.as_str() ?? return .None,
+    })
+}
+
+priv fn telegram(cfg: Config, method: str, json: str, timeout_ms: u64 = 20_000) -> Request {
+    Request { url: "https://api.telegram.org/bot${cfg.token}/$method", json: json.clone(), timeout_ms, limit: 8_000_000 }
+}
+
+priv fn result(response: Response) -> std.json.Doc from { response } fails { UserError } {
+    let err = UserError { message: API_ERROR }
+    if response.status != 200 { fail err }
+    let doc = std.json.Doc.parse_bytes(response.body) ?? fail err
+    let ok = doc.root().get("ok") ?? fail err
+    if ok.as_bool() != .Some(true) { fail err }
+    if doc.root().get("result").is_none() { fail err }
+    doc
+}
+
+pub fn startup(cfg: Config) -> str needs { Transport } fails { UserError } {
+    let me = Transport.call(telegram(cfg, "getMe", "{}"))
+    let identity = result(me)?
+    let bot = identity.root().get("result") ?? fail UserError { message: API_ERROR }
+    let username = bot.get("username") ?? fail UserError { message: API_ERROR }
+    let webhook = Transport.call(telegram(cfg, "getWebhookInfo", "{}"))
+    let info = result(webhook)?
+    let hook = info.root().get("result") ?? fail UserError { message: API_ERROR }
+    let url = hook.get("url") ?? fail UserError { message: API_ERROR }
+    if url.as_str() != .Some("") {
+        fail UserError { message: "This bot has an existing webhook. Remove it intentionally before long polling." }
+    }
+    let menu = Transport.call(telegram(cfg, "setMyCommands", COMMANDS))
+    let _ = result(menu)?
+    username.as_str() ?? fail UserError { message: API_ERROR }
+}
+
+pub struct Updates { pub next: u64, pub messages: Vec<Message> = [] }
+
+pub fn poll(cfg: Config, offset: u64) -> Updates needs { Transport } fails { UserError } {
+    let body = "{\"timeout\":30,\"limit\":32,\"allowed_updates\":[\"message\"],\"offset\":$offset}"
+    let response = Transport.call(telegram(cfg, "getUpdates", body, 45_000))
+    let doc = result(response)?
+    let batch = doc.root().get("result") ?? fail UserError { message: API_ERROR }
+    if !batch.is_array() { fail UserError { message: API_ERROR } }
+    let updates = Updates { next: offset }
+    let it = batch.elems()
+    while it.next(batch) is .Some(update) {
+        let id = update.get("update_id") ?? fail UserError { message: API_ERROR }
+        let number = id.as_u64() ?? fail UserError { message: API_ERROR }
+        if number == std.u64.MAX { fail UserError { message: API_ERROR } }
+        updates.next = number + 1
+        if read_message(update, number) is .Some(msg) { updates.messages.push(move msg) }
+    }
+    updates
+}
+
+/// Telegram only confirms updates on the next getUpdates call. On graceful
+/// shutdown confirm the processed prefix, leaving any later messages queued.
+pub fn acknowledge(cfg: Config, offset: u64) needs { Transport, std.sys.Stdio } {
+    if offset == 0 { return }
+    let body = "{\"offset\":$offset,\"timeout\":0,\"limit\":1}"
+    let response = Transport.call(telegram(cfg, "getUpdates", body, 5_000))
+    if (try result(response)).is_err() { std.sys.Stdio.eprintln("telegram_ack_failed") }
+}
+
+priv fn reply_parameters(msg: Message) -> str {
+    "{\"message_id\":${msg.id},\"allow_sending_without_reply\":true}"
+}
+
+pub fn reply(cfg: Config, msg: Message, text: str) needs { Transport, std.sys.Stdio } {
+    let json = "{\"chat_id\":${msg.chat},\"text\":${std.json.encode(text)}"
+    if !msg.private_chat { json.push(",\"reply_parameters\":${reply_parameters(msg)}") }
+    if msg.thread > 0 { json.push(",\"message_thread_id\":${msg.thread}") }
+    json.push("}")
+    let response = Transport.call(telegram(cfg, "sendMessage", json))
+    if (try result(response)).is_err() { std.sys.Stdio.eprintln("telegram_reply_failed") }
+}
+
+pub fn indicator(cfg: Config, msg: Message, video: bool) -> Request {
+    let action = if video { "upload_video" } else { "upload_photo" }
+    let json = "{\"chat_id\":${msg.chat},\"action\":\"$action\"}"
+    telegram(cfg, "sendChatAction", json, 4_000)
+}
+
+priv fn rejected_photo(response: Response) -> bool {
+    if response.status != 400 { return false }
+    let doc = std.json.Doc.parse_bytes(response.body) ?? return false
+    let description = doc.root().get("description") ?? return false
+    let reason = (description.as_str() ?? "").ascii_lower_str()
+    reason.contains("photo_invalid") || reason.contains("image_process_failed")
+}
+
+pub struct Delivery {
+    pub mode: str
+    pub filename: str
+    pub url: str
+    pub caption: str
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+pub fn deliver(cfg: Config, msg: Message, item: Delivery, data: Vec<u8>, budget: Budget) -> bool
+    needs { Transport, std.sys.Clock } fails { UserError } {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("chat_id", "${msg.chat}")
+    fields.insert("caption", item.caption.clone())
+    let button = "{\"text\":\"Open original post\",\"url\":${std.json.encode(item.url)}}"
+    fields.insert("reply_markup", "{\"inline_keyboard\":[[$button]]}")
+    if !msg.private_chat { fields.insert("reply_parameters", reply_parameters(msg)) }
+    if msg.thread > 0 { fields.insert("message_thread_id", "${msg.thread}") }
+    if budget.video {
+        fields.insert("width", "${item.width}")
+        fields.insert("height", "${item.height}")
+        if item.mode == "video" { fields.insert("supports_streaming", "true") }
+    }
+    let mode = item.mode.clone()
+    loop {
+        let method = match mode {
+            "video" => "sendVideo",
+            "animation" => "sendAnimation",
+            "photo" => "sendPhoto",
+            _ => "sendDocument",
+        }
+        let timeout = budget.left(if budget.video { 120_000 } else { 45_000 })?
+        let req = telegram(cfg, method, "", timeout)
+        let response = Transport.send(req, fields, mode, item.filename, data)
+        if mode == "photo" && rejected_photo(response) {
+            mode = "document"
+            continue
+        }
+        if response.status == 1 { let _ = budget.left(1)? }
+        return (try result(response)).is_ok()
+    }
+}

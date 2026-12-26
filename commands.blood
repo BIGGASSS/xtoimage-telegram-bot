@@ -1,0 +1,105 @@
+namespace xto
+
+pub struct State {
+    priv last_ms: Map<u64, u64> = Map.new()
+    priv themes: Map<u64, bool> = Map.new()
+}
+
+pub struct Action {
+    pub reply: str = ""
+    pub mode: str = ""
+    pub id: str = ""
+    pub dark: bool = false
+}
+
+priv const MAX_USERS: u64 = 10_000
+
+// Refresh on successful writes only. shift_remove preserves insertion order.
+priv fn remember<T>(mut entries: Map<u64, T>, user: u64, move value: T) {
+    let _ = entries.shift_remove(user)
+    if entries.len() >= MAX_USERS {
+        let oldest: u64 = entries.keys_view()[0]
+        let _ = entries.shift_remove(oldest)
+    }
+    entries.insert(user, move value)
+}
+
+priv fn help_text(cfg: Config) -> str {
+    let provider = if cfg.bearer.is_empty() { "FxTwitter (third party)" } else { "the official X API" }
+    """
+    Send me one public x.com or twitter.com post link and I’ll turn it into an image.
+
+    /image <link> — shareable photo
+    /file <link> — original PNG, without Telegram photo compression
+    /video <link> — for a post with a video or GIF: the card with the clip playing in it
+    /theme light or /theme dark — choose your style
+    /id — show your numeric Telegram user ID
+    /privacy — how post links and images are handled
+
+    Photos and video thumbnails are supported, with one quoted post. Replies include the post they reply to. Private/deleted posts cannot be fetched. Videos are still images except with /video, which plays the first 60 seconds of one clip. Longer threads and polls are not fully captured. Very long posts may not fit in one image.
+
+    Post IDs are sent to $provider. See /privacy for details.
+    """
+}
+
+priv fn privacy_text(cfg: Config) -> str {
+    let provider = if cfg.bearer.is_empty() { "FxTwitter, an independent third-party service" } else { "the official X API" }
+    let message = "Post IDs are sent to $provider; image requests go to X’s image CDN. "
+    message.push("For /video, the clip is downloaded from X’s video CDN and combined with the image in temporary files that are deleted right after. ")
+    message.push("Rendered images, videos and messages go through Telegram. Only public posts are supported. ")
+    message.push("This bot has no public gallery and does not save post content or images to disk. ")
+    message.push("It keeps bounded cooldown/theme state in memory until restart. Service providers have their own retention policies. ")
+    message.push("Only share content you have permission to reuse.")
+    message
+}
+
+priv fn select_theme(mut state: State, user: u64, words: Vec<str>) -> Action {
+    let theme = if words.len() == 2 { words[1].ascii_lower_str() } else { "" }
+    if theme != "light" && theme != "dark" {
+        return Action { reply: "Choose /theme light or /theme dark." }
+    }
+    remember(mut state.themes, user, theme == "dark")
+    let name = if theme == "dark" { "Dark" } else { "Light" }
+    Action { reply: "$name theme selected until the bot restarts." }
+}
+
+/// The caller processes one message at a time. Only admitted conversions consume cooldown.
+priv fn dispatch(
+    mut state: State, cfg: Config, user: u64, private_chat: bool,
+    text: str, username: str, now_ms: u64, video_available: bool,
+) -> Action {
+    if (cfg.private_only && !private_chat) || text.is_empty() { return Action {} }
+    let words = if text.starts_with("/") { text.split_whitespace() } else { [] }
+    let command = if words.is_empty() {
+        "/image"
+    } else {
+        let parts = words[0].split("@")
+        if parts.len() > 1 && (parts.len() != 2 || username.is_empty() || !parts[1].eq_ignore_ascii_case(username)) {
+            return Action {}
+        }
+        parts[0].ascii_lower_str()
+    }
+    if command == "/id" { return Action { reply: "Your Telegram user ID: $user" } }
+    if cfg.allowed.len() > 0 && !cfg.allowed.contains(user) {
+        return Action { reply: "This is a private bot. Your account is not on its allowlist." }
+    }
+    let mode = match command {
+        "/image" => "photo",
+        "/file" => "document",
+        "/video" => "video",
+        "/theme" => return select_theme(mut state, user, words),
+        "/privacy" => return Action { reply: privacy_text(cfg) },
+        _ => return Action { reply: help_text(cfg) },
+    }
+    let link = extract_post_link(text) catch { err => return Action { reply: err.message } }
+    if mode == "video" && !video_available {
+        return Action { reply: "Video rendering isn’t set up on this bot. Try /image instead." }
+    }
+    if state.last_ms.lookup(user) is .Some(last) {
+        if now_ms < last || (now_ms - last) / 1000 < cfg.cooldown {
+            return Action { reply: "Please wait ${cfg.cooldown} seconds between images." }
+        }
+    }
+    remember(mut state.last_ms, user, now_ms)
+    Action { mode, id: link.id, dark: state.themes.lookup(user) ?? cfg.dark }
+}
