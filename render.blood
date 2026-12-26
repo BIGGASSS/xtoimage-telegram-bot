@@ -553,7 +553,9 @@ pub fn render(card: Card, images: Map<str, Vec<u8>>, dark: bool, live: Slot) -> 
     let quote = !card.quote.id.is_empty()
     if parent { validate_post(card.parent)? }
     if quote { validate_post(card.quote)? }
-    let .Some(canvas) = Draw.open(CARD_WIDTH, MAX_HEIGHT, c"Inter,Segoe UI,Helvetica Neue,Noto Sans,Arial,Noto Sans CJK JP,Noto Color Emoji,sans-serif") else {
+    // Let Pango choose emoji fallback. Explicitly naming Noto Color Emoji can
+    // make Fontconfig prefer its keycap glyphs for ordinary digits and spaces.
+    let .Some(canvas) = Draw.open(CARD_WIDTH, MAX_HEIGHT, c"Inter,Segoe UI,Helvetica Neue,Noto Sans,Arial,Noto Sans CJK JP,sans-serif") else {
         fail UserError { message: RENDER_ERROR }
     }
     defer Draw.close(canvas)

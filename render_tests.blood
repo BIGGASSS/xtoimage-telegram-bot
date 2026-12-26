@@ -82,6 +82,23 @@ priv fn scanlines(data: [u8]) -> Vec<u8> fails { std.compress.deflate.Error } {
     std.compress.deflate.inflate_zlib(stream.view_of(), std.compress.deflate.Options { max_out: 26000000 })?
 }
 
+test "plain digits use the dark theme's text color, not emoji glyphs" {
+    provide { Draw } {
+        let card = Card { post: Post { text: "2026" } }
+        let frame = render(card, Map.new(), true, Slot {})?
+        let rows = scanlines(frame.png)?
+        // Below the header, the only ink on this card is the year.
+        let stride = frame.width * 3 + 1
+        let ink: u64 = 0
+        for y in 168..frame.height {
+            for x in 60..220 {
+                if std.bytes.load_u24_be(rows, y * stride + 1 + x * 3) == 0xe7e9ea { ink += 1 }
+            }
+        }
+        assert ink > 0
+    }
+}
+
 priv fn red_picture() -> Vec<u8> {
     std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAwAAAAGCAIAAAB4jOjWAAAAE0lEQVQI12P8z0AYMBGhZlAqAgDiNQELkmxaPgAAAABJRU5ErkJggg==", .Standard) ?? []
 }
