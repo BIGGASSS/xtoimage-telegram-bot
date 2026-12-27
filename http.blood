@@ -8,6 +8,8 @@ pub struct Request {
     pub limit: u64 = 2000000
     /// Positive overall timeout, including time waiting for a connection.
     pub timeout_ms: u64 = 20000
+    /// Batch-only, best-effort chat action. No response is collected.
+    pub indicator: bool = false
 }
 
 pub struct Response {
@@ -22,6 +24,7 @@ priv struct Transfer { priv raw: u64 = 0 }
 /// Single-threaded. The native multi handle owns the shared connection pool.
 pub extern service Http {
     priv fn open(url: std.ffi.CStr, auth: std.ffi.CStr, json: [u8], limit: u64, timeout_ms: u64) -> Option<Transfer> = "xto_http_open";
+    priv fn indicator(t: Transfer) = "xto_http_indicator";
     priv fn run(batch: [Transfer]) = "xto_http_run";
     priv fn add_field(t: Transfer, name: std.ffi.CStr, value: [u8]) -> i32 = "xto_http_add_field";
     priv fn send_file(t: Transfer, field: std.ffi.CStr, filename: std.ffi.CStr, data: [u8]) = "xto_http_send_file";
@@ -60,7 +63,15 @@ pub fn request(req: Request) -> Response needs { Http } {
 /// Execute concurrently but collect in input order, including failures.
 pub fn download_all(reqs: Vec<Request>) -> Vec<Response> needs { Http } {
     let batch: Vec<Transfer> = Vec.with_capacity(reqs.len())
-    for req in reqs { batch.push(http_open(req, req.json) ?? Transfer {}) }
+    for req in reqs {
+        let t = http_open(req, req.json) ?? Transfer {}
+        if req.indicator {
+            Http.indicator(t)
+            batch.push(Transfer {})
+        } else {
+            batch.push(t)
+        }
+    }
     Http.run(batch)
     let responses: Vec<Response> = Vec.with_capacity(batch.len())
     for t in batch { responses.push(http_finish(t)) }

@@ -37,6 +37,9 @@ test "HTTP batches retain slots for failed requests and accept an empty batch" {
             assert result.status == 0
             assert result.body.is_empty()
         }
+        let ignored = Request { url: "file:///dev/null", indicator: true }
+        let mixed = download_all([ignored.clone(), ignored, reqs[0].clone()])
+        assert mixed.len() == 3 && mixed[0].status == 0 && mixed[2].status == 0
     }
 }
 

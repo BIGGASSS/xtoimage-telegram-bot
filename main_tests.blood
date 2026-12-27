@@ -67,6 +67,14 @@ priv layer Offline(webhook: bool, clip: Vec<u8>, kind: str): Transport needs { s
         let caption = fields.get("caption") ?? ""
         assert caption.starts_with("@jack\nhttps://x.com/jack/status/20")
         assert (try std.json.Doc.parse(fields.get("reply_markup") ?? "")).is_ok()
+        if field.is_empty() {
+            assert data.is_empty()
+            let mode = if kind == "gif" { "animation" } else if kind == "video" { "video" } else { "document" }
+            assert fields.lookup(mode) == .Some("saved-$mode")
+            std.sys.Env.TestControl.set("reused", mode)
+            if kind == "photo" { return response_json("{}", 400) }
+            return response_json(r#"{"ok":true,"result":{}}"#)
+        }
         std.sys.Env.TestControl.set(field, filename)
         if kind == "photo" {
             assert data.len() > 1000 && std.bytes.load_u32_be(data, 0) == 0x89504e47
@@ -86,7 +94,7 @@ priv layer Offline(webhook: bool, clip: Vec<u8>, kind: str): Transport needs { s
                 assert req.url.ends_with("/sendVideo") && fields.lookup("supports_streaming") == .Some("true")
             }
         }
-        response_json(r#"{"ok":true,"result":{}}"#)
+        response_json(r#"{"ok":true,"result":{"document":{"file_id":"saved-document"},"animation":{"file_id":"saved-animation"},"video":{"file_id":"saved-video"}}}"#)
     }
 }
 
@@ -112,6 +120,13 @@ test "bot: startup to update filtering, group topic, theme, photo fallback and c
             assert std.sys.Env.var("document") == .Some("x-20-dark.png")
             handle(mut state, cfg, updates.messages[1], username, false)
             assert (std.sys.Env.var("reply") ?? "").contains("Please wait")
+            assert state.sent.is_empty() // Don't remember a rejected photo as a document.
+            let action = Action { mode: "document", dark: true, id: "20" }
+            assert convert(mut state, cfg, updates.messages[1], action)?
+            std.sys.Env.TestControl.set("document", "")
+            assert convert(mut state, cfg, updates.messages[1], action)?
+            assert std.sys.Env.var("reused") == .Some("document")
+            assert std.sys.Env.var("document") == .Some("x-20-dark.png")
             acknowledge(cfg, updates.messages[1].update_id + 1)
             assert (std.sys.Env.var("ack") ?? "").contains("\"offset\":13")
         }
@@ -143,10 +158,40 @@ test "bot: MP4 validation, real rounded card composition and Telegram video vs a
                 } else {
                     let field = if kind == "gif" { "animation" } else { "video" }
                     assert std.sys.Env.var(field) == .Some("x-20-light.mp4")
+                    // No executable is needed on a validated hit.
+                    let repeat = Config { token: "123:test", ffmpeg: "/missing/ffmpeg" }
+                    assert convert(mut state, repeat, msg, Action { mode: "video", id: "20" })?
+                    assert std.sys.Env.var("reused") == .Some(field)
                 }
             }
         }
     }
+}
+
+test "bot: reuse the largest Telegram photo, not a thumbnail" {
+    let response = response_json(r#"{"ok":true,"result":{"photo":[{"width":1080,"file_id":"full"},{"width":90,"file_id":"small"}]}}"#)
+    assert file_id(result(response)?, "photo") == "full"
+}
+
+test "bot: file reuse is scoped to chat, mode, theme, post and downloaded content" {
+    let card = demo_card("image-rich")
+    let action = Action { mode: "photo" }
+    let assets = Assets {}
+    let key = delivery_key(1, action, card, assets)
+    assert key != delivery_key(2, action, card, assets)
+    assert key != delivery_key(1, Action { mode: "document" }, card, assets)
+    assert key != delivery_key(1, Action { mode: "photo", dark: true }, card, assets)
+    assets.images.insert("first", [1])
+    let with_image = delivery_key(1, action, card, assets)
+    assert key != with_image
+    assets.images.insert("first", [2])
+    assert with_image != delivery_key(1, action, card, assets)
+    assets.images = Map.new()
+    assets.source = [1]
+    assert key != delivery_key(1, action, card, assets)
+    assets.source = []
+    card.quote.text = "edited"
+    assert key != delivery_key(1, action, card, assets)
 }
 
 test "bot: caption warnings are scoped, deduplicated and bounded" {

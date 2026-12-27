@@ -154,7 +154,8 @@ priv fn video_command(ffmpeg: str, dir: str, graph: str, audio: bool, timeout_ms
         "-protocol_whitelist", "file", "-f", "image2", "-i", "$dir/card.png",
         "-protocol_whitelist", "file", "-f", "mov", "-t", "$VIDEO_SECONDS", "-i", "$dir/in.mp4",
         "-protocol_whitelist", "file", "-f", "image2", "-i", "$dir/cover.png",
-        "-filter_complex", graph.clone(), "-map", "[out]",
+        // Keep the simple overlay graph serial and spend workers on H.264.
+        "-filter_complex_threads", "1", "-filter_complex", graph.clone(), "-map", "[out]",
     ]
     if audio {
         args.append_move(["-map", "1:a:0?", "-c:a", "aac", "-b:a", "128k", "-ac", "2"])
@@ -164,7 +165,7 @@ priv fn video_command(ffmpeg: str, dir: str, graph: str, audio: bool, timeout_ms
     args.append_move([
         "-c:v", "libx264", "-preset", "veryfast", "-x264-params", "bframes=0", "-crf", "20",
         "-maxrate", "4M", "-bufsize", "8M", "-r", "$VIDEO_FPS", "-t", "$VIDEO_SECONDS",
-        "-threads", "2", "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4", "$dir/out.mp4",
+        "-threads", "3", "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4", "$dir/out.mp4",
     ])
     // No shell, inherited bot environment or diagnostics containing stream metadata.
     // A nonzero budget makes SystemProcess kill and reap the group on timeout.

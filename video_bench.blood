@@ -1,0 +1,39 @@
+namespace xto.bench_video
+
+// Generate the input outside the timed region. Include probing, rendering,
+// temporary files, ffmpeg and reading the result, as in a /video request.
+pub fn main() -> u8 {
+    provide { std.sys.Host, xto.Draw } {
+        let images = xto.demo_images() ?? return 1
+        let temp = std.r#test.TempDir.with_prefix("xto-bench") ?? return 1
+        defer { let _ = try std.r#test.TempDir.close(move temp) }
+        let path = "${temp.path()}/clip.mp4"
+        for size in ["1280x720", "720x1280", "640x360"] {
+            let cmd = std.sys.command("ffmpeg")
+            cmd.args = [
+                "-nostdin", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=s=$size:r=30:d=6",
+                "-f", "lavfi", "-i", "sine=duration=6",
+                "-c:a", "aac", "-c:v", "libx264", "-threads", "2",
+                "-preset", "veryfast", "-b:v", "2M", path.clone(),
+            ]
+            let _ = std.sys.Process.run(cmd) ?? return 1
+            let assets = xto.Assets { images: images.clone(), source: std.sys.Fs.read(path) ?? return 1 }
+            let grid = size == "640x360"
+            let card = xto.demo_card(if grid { "image-rich" } else { "reply" })
+            let i: u64 = if grid { 1 } else { 0 }
+            card.post.media[i] = xto.Media { video: true, animated: grid, video_url: "clip" }
+            let live = xto.live_slot(card) ?? return 1
+            let times: Vec<u64> = []
+            for _ in 0..3 {
+                let start = std.sys.Clock.now()
+                let result = xto.compose(card, assets, false, live) ?? return 1
+                times.push((std.sys.Clock.now() - start) / 1_000_000)
+                std.sys.Stdio.eprintln("$size -> ${result.width}×${result.height}: ${result.data.len()} bytes")
+            }
+            times.sort()
+            std.sys.Stdio.eprintln("$size: median ${times[1]} ms")
+        }
+        0
+    }
+}

@@ -3,6 +3,7 @@ namespace xto
 /// Only static or locally constructed, user-facing messages may cross this boundary.
 pub struct UserError { pub message: str }
 
+@derive(std.Json)
 pub struct Media {
     pub url: str = ""
     pub video: bool = false
@@ -12,6 +13,7 @@ pub struct Media {
     pub duration: f64 = 0.0
 }
 
+@derive(std.Json)
 pub struct Post {
     pub id: str = ""
     pub url: str = ""
@@ -28,6 +30,7 @@ pub struct Post {
 }
 
 /// Exactly one level of context. An empty id denotes an absent quote or parent.
+@derive(std.Json)
 pub struct Card {
     pub post: Post
     pub quote: Post = Post {}
