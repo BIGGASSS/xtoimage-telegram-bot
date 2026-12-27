@@ -12,11 +12,11 @@ Send a public X or Twitter post link to your bot. It replies with a 1080 px wide
 
 These are fictional examples. Run `make demo` to regenerate them offline.
 
-The bot is written in [Blood](https://github.com/anomalyco/blood). It uses the Telegram Bot API directly over libcurl and draws cards with Pango and Cairo. No browser, Python runtime, database, inbound port or webhook is required. Blood is pre-alpha; the project pins **0.0.23**. The bot uses the system TLS stack through libcurl, not Blood’s experimental TLS implementation.
+The bot is written in [Blood](https://github.com/anomalyco/blood). It uses the Telegram Bot API directly over libcurl and draws cards with Pango and Cairo. No browser, Python runtime, database, inbound port or webhook is required. Blood is pre-alpha; the project pins **0.0.25**. The bot uses the system TLS stack through libcurl, not Blood’s experimental TLS implementation.
 
 ## Build and run
 
-On Linux, install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and put `blood` on `PATH`. Keep the extracted `std-store` beside the compiler. You also need Clang 16+, Make, pkg-config, libcurl 7.85+, Pango 1.50+, Cairo, libpng, libjpeg-turbo, libwebp and giflib. For example, on Ubuntu 24.04:
+On Linux, install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and put `blood` on `PATH`. Keep the extracted `std-store` beside the compiler. You also need Clang 16+, Make, pkg-config, libcurl 7.85+, Pango 1.50+, Cairo, libpng, libjpeg-turbo, libwebp and giflib. For example, on Ubuntu 24.04:
 
 ```sh
 sudo apt install build-essential clang pkg-config ca-certificates libcurl4-openssl-dev \
