@@ -87,6 +87,7 @@ priv layer Offline(webhook: bool, clip: Vec<u8>, kind: str): Transport needs { s
         } else {
             assert data.len() > 1000 && std.bytes.load_u32_be(data, 4) == 0x66747970
             assert fields.lookup("width") == .Some("1080") && fields.contains("height")
+            std.sys.Env.TestControl.set("height", fields.get("height") ?? "")
             assert caption.contains("first 60") && !caption.contains("still previews")
             if kind == "gif" {
                 assert req.url.ends_with("/sendAnimation") && !fields.contains("supports_streaming")
@@ -164,6 +165,29 @@ test "bot: MP4 validation, real rounded card composition and Telegram video vs a
                     assert std.sys.Env.var("reused") == .Some(field)
                 }
             }
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "bot: a fallback video is delivered but a repeat probes again" {
+    provide { std.sys.Host, Draw } {
+        let program = std.sys.which("ffmpeg", .BinaryOnly)
+        assert program.is_some() == video_available()
+        let .Some(ffmpeg) = program else { return }
+        let temp = std.r#test.TempDir.with_prefix("retry")?
+        defer std.r#test.TempDir.close(move temp)?
+        let clip = video_fixture_clip(temp.path(), "color=c=red:s=320x320:r=25:d=1")?
+        let cfg = Config { token: "123:test", ffmpeg }
+        provide { std.sys.Env.Test, Offline(false, clip, "video") } {
+            let state = State {}
+            let msg = poll(cfg, 11)?.messages[1].clone()
+            let action = Action { mode: "video", id: "20" }
+            provide { ProbeTimeout } { assert convert(mut state, cfg, msg, action)? }
+            let fallback = std.sys.Env.var("height")
+            assert fallback.is_some() && state.sent.is_empty()
+            assert convert(mut state, cfg, msg, action)?
+            assert std.sys.Env.var("height") != fallback && state.sent.len() == 1
         }
     }
 }

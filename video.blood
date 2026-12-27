@@ -213,7 +213,7 @@ pub fn compose(card: Card, assets: Assets, dark: bool, live: Slot, ffmpeg: str =
         let command = video_command(program, dir, video_graph(frame, size), audio, budget.left(150_000)?)
         let _ = std.sys.Process.run(command)?
         let data = read_video("$dir/out.mp4")?
-        Video { data, width: size.width, height: size.height, missing_media: frame.missing_media }
+        Video { data, width: size.width, height: size.height, missing_media: frame.missing_media, measured: slot.aspect > 0.0 }
     } catch {
         std.sys.IoError { kind: .TimedOut, .. } => fail UserError { message: "This video took too long to prepare. Please try again." },
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail UserError { message: VIDEO_FAILED },

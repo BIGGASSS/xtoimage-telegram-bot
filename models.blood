@@ -64,6 +64,7 @@ pub struct Frame {
 
 pub struct Video {
     pub data: Vec<u8>
+    pub measured: bool
     pub missing_media: bool
     pub width: u64
     pub height: u64

@@ -171,7 +171,7 @@ priv fn file_id(doc: std.json.Doc, mode: str) -> str {
 }
 
 priv fn deliver(mut sent: Map<str, SentFile>, key: str, cfg: Config, msg: Message, item: Delivery,
-               data: Vec<u8>, budget: Budget) -> Option<bool>
+               data: Vec<u8>, budget: Budget, cacheable: bool = true) -> Option<bool>
     needs { Transport, std.sys.Clock } fails { UserError } {
     let fields: Map<str, str> = Map.new()
     fields.insert("chat_id", "${msg.chat}")
@@ -210,7 +210,7 @@ priv fn deliver(mut sent: Map<str, SentFile>, key: str, cfg: Config, msg: Messag
         if response.status == 1 { let _ = budget.left(1)? }
         let doc = result(response) ?? return .Some(false)
         // A transient photo rejection must not turn later photos into documents.
-        if !reuse && mode == item.file.mode {
+        if cacheable && !reuse && mode == item.file.mode {
             let id = file_id(doc, mode)
             if !id.is_empty() && id.len() <= 1024 {
                 if sent.len() >= 32 {

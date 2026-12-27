@@ -71,7 +71,8 @@ priv fn convert(mut state: State, cfg: Config, msg: Message, action: Action) -> 
             width: output.width, height: output.height,
         }
         item.filename = "$name.mp4"
-        return deliver(mut state.sent, key, cfg, msg, item, output.data, budget)? ?? false
+        // A later probe may recover and give this clip a better layout.
+        return deliver(mut state.sent, key, cfg, msg, item, output.data, budget, output.measured)? ?? false
     }
     let frame = render(card, assets.images, action.dark, live)?
     item.caption = caption(card, frame.missing_media, clip)
