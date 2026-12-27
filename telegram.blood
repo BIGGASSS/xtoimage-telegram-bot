@@ -125,7 +125,9 @@ pub fn reply(cfg: Config, msg: Message, text: str) needs { Transport, std.sys.St
 pub fn indicator(cfg: Config, msg: Message, video: bool) -> Request {
     let action = if video { "upload_video" } else { "upload_photo" }
     let json = "{\"chat_id\":${msg.chat},\"action\":\"$action\"}"
-    telegram(cfg, "sendChatAction", json, 4_000)
+    let req = telegram(cfg, "sendChatAction", json, 4_000)
+    req.indicator = true
+    req
 }
 
 priv fn rejected_photo(response: Response) -> bool {
@@ -136,16 +138,40 @@ priv fn rejected_photo(response: Response) -> bool {
     reason.contains("photo_invalid") || reason.contains("image_process_failed")
 }
 
-pub struct Delivery {
-    pub mode: str
-    pub filename: str
-    pub url: str
-    pub caption: str
-    pub width: u64 = 0
-    pub height: u64 = 0
+priv struct Delivery {
+    file: SentFile
+    filename: str
+    url: str
+    caption: str
 }
 
-pub fn deliver(cfg: Config, msg: Message, item: Delivery, data: Vec<u8>, budget: Budget) -> bool
+priv struct SentFile {
+    id: str = ""
+    mode: str
+    missing: bool = false
+    width: u64 = 0
+    height: u64 = 0
+}
+
+priv fn file_id(doc: std.json.Doc, mode: str) -> str {
+    let message = doc.root().get("result") ?? return ""
+    let media = message.get(mode) ?? return ""
+    if mode != "photo" { return (media.get("file_id") ?? return "").as_str() ?? "" }
+    let id = ""
+    let largest: u64 = 0
+    let it = media.elems()
+    while it.next(media) is .Some(size) {
+        let width = (size.get("width") ?? continue).as_u64() ?? continue
+        if width >= largest {
+            id = (size.get("file_id") ?? continue).as_str() ?? continue
+            largest = width
+        }
+    }
+    id
+}
+
+priv fn deliver(mut sent: Map<str, SentFile>, key: str, cfg: Config, msg: Message, item: Delivery,
+               data: Vec<u8>, budget: Budget, cacheable: bool = true) -> Option<bool>
     needs { Transport, std.sys.Clock } fails { UserError } {
     let fields: Map<str, str> = Map.new()
     fields.insert("chat_id", "${msg.chat}")
@@ -155,11 +181,13 @@ pub fn deliver(cfg: Config, msg: Message, item: Delivery, data: Vec<u8>, budget:
     if !msg.private_chat { fields.insert("reply_parameters", reply_parameters(msg)) }
     if msg.thread > 0 { fields.insert("message_thread_id", "${msg.thread}") }
     if budget.video {
-        fields.insert("width", "${item.width}")
-        fields.insert("height", "${item.height}")
-        if item.mode == "video" { fields.insert("supports_streaming", "true") }
+        fields.insert("width", "${item.file.width}")
+        fields.insert("height", "${item.file.height}")
+        if item.file.mode == "video" { fields.insert("supports_streaming", "true") }
     }
-    let mode = item.mode.clone()
+    let mode = item.file.mode.clone()
+    let reuse = !item.file.id.is_empty()
+    if reuse { fields.insert(mode.clone(), item.file.id.clone()) }
     loop {
         let method = match mode {
             "video" => "sendVideo",
@@ -169,12 +197,31 @@ pub fn deliver(cfg: Config, msg: Message, item: Delivery, data: Vec<u8>, budget:
         }
         let timeout = budget.left(if budget.video { 120_000 } else { 45_000 })?
         let req = telegram(cfg, method, "", timeout)
-        let response = Transport.send(req, fields, mode, item.filename, data)
+        let response = Transport.send(req, fields, if reuse { "" } else { mode }, item.filename, data)
+        // Only retry an explicit rejection, never an ambiguous upload failure.
+        if reuse && response.status == 400 {
+            let _ = sent.shift_remove(key)
+            return .None
+        }
         if mode == "photo" && rejected_photo(response) {
             mode = "document"
             continue
         }
         if response.status == 1 { let _ = budget.left(1)? }
-        return (try result(response)).is_ok()
+        let doc = result(response) ?? return .Some(false)
+        // A transient photo rejection must not turn later photos into documents.
+        if cacheable && !reuse && mode == item.file.mode {
+            let id = file_id(doc, mode)
+            if !id.is_empty() && id.len() <= 1024 {
+                if sent.len() >= 32 {
+                    let oldest = sent.keys_view()[0].clone()
+                    let _ = sent.shift_remove(oldest)
+                }
+                let file = item.file.clone()
+                file.id = move id
+                sent.insert(key.clone(), move file)
+            }
+        }
+        return .Some(true)
     }
 }

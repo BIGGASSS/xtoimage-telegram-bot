@@ -154,7 +154,8 @@ priv fn video_command(ffmpeg: str, dir: str, graph: str, audio: bool, timeout_ms
         "-protocol_whitelist", "file", "-f", "image2", "-i", "$dir/card.png",
         "-protocol_whitelist", "file", "-f", "mov", "-t", "$VIDEO_SECONDS", "-i", "$dir/in.mp4",
         "-protocol_whitelist", "file", "-f", "image2", "-i", "$dir/cover.png",
-        "-filter_complex", graph.clone(), "-map", "[out]",
+        // Keep the simple overlay graph serial and spend workers on H.264.
+        "-filter_complex_threads", "1", "-filter_complex", graph.clone(), "-map", "[out]",
     ]
     if audio {
         args.append_move(["-map", "1:a:0?", "-c:a", "aac", "-b:a", "128k", "-ac", "2"])
@@ -164,7 +165,7 @@ priv fn video_command(ffmpeg: str, dir: str, graph: str, audio: bool, timeout_ms
     args.append_move([
         "-c:v", "libx264", "-preset", "veryfast", "-x264-params", "bframes=0", "-crf", "20",
         "-maxrate", "4M", "-bufsize", "8M", "-r", "$VIDEO_FPS", "-t", "$VIDEO_SECONDS",
-        "-threads", "2", "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4", "$dir/out.mp4",
+        "-threads", "3", "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4", "$dir/out.mp4",
     ])
     // No shell, inherited bot environment or diagnostics containing stream metadata.
     // A nonzero budget makes SystemProcess kill and reap the group on timeout.
@@ -212,7 +213,7 @@ pub fn compose(card: Card, assets: Assets, dark: bool, live: Slot, ffmpeg: str =
         let command = video_command(program, dir, video_graph(frame, size), audio, budget.left(150_000)?)
         let _ = std.sys.Process.run(command)?
         let data = read_video("$dir/out.mp4")?
-        Video { data, width: size.width, height: size.height, missing_media: frame.missing_media }
+        Video { data, width: size.width, height: size.height, missing_media: frame.missing_media, measured: slot.aspect > 0.0 }
     } catch {
         std.sys.IoError { kind: .TimedOut, .. } => fail UserError { message: "This video took too long to prepare. Please try again." },
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail UserError { message: VIDEO_FAILED },

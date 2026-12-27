@@ -26,7 +26,23 @@ priv fn caption(card: Card, missing: bool, clip: Media) -> str {
     text
 }
 
-priv fn convert(cfg: Config, msg: Message, action: Action) -> bool
+// Re-fetch the post and assets on every request. Only reuse a Telegram
+// file for identical inputs in the same chat, never by post ID alone.
+priv fn delivery_key(chat: i64, action: Action, card: Card, assets: Assets) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update("$chat:${action.mode}:${action.dark}:")
+    hash.update(std.crypto.sha256(std.json.encode(card)))
+    hash.update(std.crypto.sha256(assets.source))
+    for url in assets.images.keys_view() {
+        if assets.images.get_view(url) is .Some(data) {
+            hash.update(std.crypto.sha256(url))
+            hash.update(std.crypto.sha256(data.view_of()))
+        }
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn convert(mut state: State, cfg: Config, msg: Message, action: Action) -> bool
     needs { Transport, Draw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { UserError } {
     let video = action.mode == "video"
     let budget = Budget { video, deadline: now_ms() + if video { 240_000 } else { 90_000 } }
@@ -38,22 +54,32 @@ priv fn convert(cfg: Config, msg: Message, action: Action) -> bool
     let theme = if action.dark { "dark" } else { "light" }
     let name = "x-${card.post.id}-$theme"
     let item = Delivery {
-        mode: action.mode.clone(), caption: "", filename: "$name.png", url: card.post.url.clone(),
+        file: SentFile { mode: action.mode.clone() }, caption: "", filename: "$name.png", url: card.post.url.clone(),
+    }
+    let key = delivery_key(msg.chat, action, card, assets)
+    if (try state.sent.get(key)) is .Ok(file) {
+        item.caption = caption(card, file.missing, clip)
+        item.file = move file
+        if deliver(mut state.sent, key, cfg, msg, item, [], budget)? is .Some(ok) { return ok }
+        item.file = SentFile { mode: action.mode.clone() }
     }
     if video {
         let output = compose(card, assets, action.dark, live, cfg.ffmpeg, budget.left(150_000)?)?
         item.caption = caption(card, output.missing_media, clip)
-        item.mode = if clip.animated { "animation" } else { "video" }
+        item.file = SentFile {
+            mode: if clip.animated { "animation" } else { "video" }, missing: output.missing_media,
+            width: output.width, height: output.height,
+        }
         item.filename = "$name.mp4"
-        item.width = output.width
-        item.height = output.height
-        return deliver(cfg, msg, item, output.data, budget)?
+        // A later probe may recover and give this clip a better layout.
+        return deliver(mut state.sent, key, cfg, msg, item, output.data, budget, output.measured)? ?? false
     }
     let frame = render(card, assets.images, action.dark, live)?
     item.caption = caption(card, frame.missing_media, clip)
     if frame.png.len() > 45_000_000 { fail UserError { message: "This image is too large to send safely." } }
-    if frame.png.len() > 9_500_000 { item.mode = "document" }
-    deliver(cfg, msg, item, frame.png, budget)?
+    item.file.missing = frame.missing_media
+    if frame.png.len() > 9_500_000 { item.file.mode = "document" }
+    deliver(mut state.sent, key, cfg, msg, item, frame.png, budget)? ?? false
 }
 
 pub fn handle(mut state: State, cfg: Config, msg: Message, username: str, has_video: bool)
@@ -61,7 +87,7 @@ pub fn handle(mut state: State, cfg: Config, msg: Message, username: str, has_vi
     let action = dispatch(mut state, cfg, msg.user, msg.private_chat, msg.text, username, now_ms(), has_video)
     if !action.reply.is_empty() { reply(cfg, msg, action.reply) }
     if action.mode.is_empty() { return }
-    let sent = convert(cfg, msg, action) catch {
+    let sent = convert(mut state, cfg, msg, action) catch {
         e => {
             reply(cfg, msg, e.message)
             return

@@ -16,8 +16,11 @@ typedef struct {
 
 // Single-threaded: easy handles are per request, the connection cache is not.
 static CURLM *pool;
+static Transfer *indicator;
+static void clear_indicator(void);
 
 static void shutdown_http(void) {
+    clear_indicator();
     if (pool) curl_multi_cleanup(pool);
     curl_global_cleanup();
 }
@@ -117,21 +120,31 @@ fail:
     return 0;
 }
 
-void xto_http_run(const uint64_t *ids, size_t count) {
-    if (!pool || !count) return;
-    for (size_t i = 0; i < count; ++i) {
-        Transfer *t = (Transfer *)ids[i];
-        if (t) t->added = curl_multi_add_handle(pool, t->easy) == CURLM_OK;
-    }
-    int running;
-    do {
-        if (curl_multi_perform(pool, &running)) break;
-        if (running && curl_multi_poll(pool, NULL, 0, 1000, NULL)) break;
-    } while (running);
+static void clear_indicator(void) {
+    if (!indicator) return;
+    curl_multi_remove_handle(pool, indicator->easy);
+    xto_http_finish((uint64_t)indicator, NULL, 0);
+    indicator = NULL;
+}
 
+// Own at most one optional JSON POST. Its inputs are already copied; the
+// same multi loop drives it during lookup, media downloads and delivery.
+void xto_http_indicator(uint64_t id) {
+    clear_indicator();
+    Transfer *t = (Transfer *)id;
+    if (!t) return;
+    if (curl_multi_add_handle(pool, t->easy) == CURLM_OK) indicator = t;
+    else xto_http_finish(id, NULL, 0);
+}
+
+static void completions(void) {
     int remaining;
     CURLMsg *msg;
     while ((msg = curl_multi_info_read(pool, &remaining))) {
+        if (indicator && msg->easy_handle == indicator->easy) {
+            clear_indicator();
+            continue;
+        }
         char *ctx = NULL;
         if (msg->msg != CURLMSG_DONE || curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &ctx)) continue;
         Transfer *t = (Transfer *)ctx;
@@ -142,6 +155,21 @@ void xto_http_run(const uint64_t *ids, size_t count) {
             curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &code);
             t->status = code;
         }
+    }
+}
+
+void xto_http_run(const uint64_t *ids, size_t count) {
+    if (!pool || !count) return;
+    for (size_t i = 0; i < count; ++i) {
+        Transfer *t = (Transfer *)ids[i];
+        if (t) t->added = curl_multi_add_handle(pool, t->easy) == CURLM_OK;
+    }
+    int running;
+    while (!curl_multi_perform(pool, &running)) {
+        completions();
+        // After draining completions an attached indicator is still running.
+        if (!running || (running == 1 && indicator)) break;
+        if (curl_multi_poll(pool, NULL, 0, 1000, NULL)) break;
     }
     for (size_t i = 0; i < count; ++i) {
         Transfer *t = (Transfer *)ids[i];
@@ -186,10 +214,13 @@ static int seek_file(void *ctx, curl_off_t offset, int origin) {
 void xto_http_send_file(uint64_t id, const char *name, const char *filename,
                         const unsigned char *data, size_t len) {
     Transfer *t = (Transfer *)id;
-    curl_mimepart *part = new_part(t, name);
     File file = {data, len, 0};
-    if (!part || curl_mime_filename(part, filename) ||
-        curl_mime_data_cb(part, (curl_off_t)len, read_file, seek_file, NULL, &file)) return;
+    // A Telegram file_id is already a text field; no file part is needed.
+    if (*name) {
+        curl_mimepart *part = new_part(t, name);
+        if (!part || curl_mime_filename(part, filename) ||
+            curl_mime_data_cb(part, (curl_off_t)len, read_file, seek_file, NULL, &file)) return;
+    }
     // Drop the callback before its stack context and borrowed Blood slice expire.
     if (!curl_easy_setopt(t->easy, CURLOPT_MIMEPOST, t->mime)) {
         xto_http_run(&id, 1);

@@ -11,6 +11,13 @@
 #include <png.h>
 #include <webp/demux.h>
 
+// Debian trixie and newer ship the SIMD, separable resize API. Older
+// systems keep Cairo's high-quality convolution without an extra dependency.
+#if __has_include(<stb/stb_image_resize2.h>)
+#define STB_IMAGE_RESIZE_IMPLEMENTATION
+#include <stb/stb_image_resize2.h>
+#endif
+
 #define MAX_BYTES 8000000
 #define MAX_PIXELS 16000000
 
@@ -361,6 +368,30 @@ int xto_picture(cairo_t *cr, const unsigned char *data, size_t len,
     };
     int sw = cairo_image_surface_get_width(s), sh = cairo_image_surface_get_height(s);
     double scale = fit(w, h, cover, sw, sh, orient);
+#ifdef STB_IMAGE_RESIZE_IMPLEMENTATION
+    // Resize before rotation. The decoded pixels are premultiplied, so filter
+    // all four channels equally. Keep extreme reductions on Cairo to
+    // bound the size of the separable filter's coefficient tables.
+    if (!cover && scale < 1.0 && scale >= 1.0 / 64) {
+        int rw = sw * scale + 0.5, rh = sh * scale + 0.5;
+        cairo_surface_t *small = canvas(rw, rh);
+        if (small && stbir_resize(pixels(s), sw, sh, sw * 4, pixels(small), rw, rh, rw * 4,
+                                  STBIR_4CHANNEL, STBIR_TYPE_UINT8, STBIR_EDGE_CLAMP, STBIR_FILTER_CATMULLROM)) {
+            cairo_surface_destroy(s);
+            s = small;
+            cairo_surface_mark_dirty(s);
+            // Place the resized raster on whole pixels. With odd leftover
+            // space a half-pixel translation would filter the image twice.
+            x += (w - (orient >= 5 ? rh : rw)) / 2;
+            y += (h - (orient >= 5 ? rw : rh)) / 2;
+            w = orient >= 5 ? rh : rw;
+            h = orient >= 5 ? rw : rh;
+            sw = rw;
+            sh = rh;
+            scale = 1;
+        } else if (small) cairo_surface_destroy(small);
+    }
+#endif
     double dw = cover ? w : scale * (orient >= 5 ? sh : sw);
     double dh = cover ? h : scale * (orient >= 5 ? sw : sh);
     cairo_path_t *path = cairo_copy_path(cr); // cairo_save does not save the current path.

@@ -2,9 +2,9 @@ BLOOD ?= blood
 CFLAGS ?= -O3 -g
 PKGS = pangocairo libpng libjpeg libwebpdemux libwebp libcurl
 CPPFLAGS += $(shell pkg-config --cflags $(PKGS))
-LDLIBS += $(shell pkg-config --libs $(PKGS)) -lgif
+LDLIBS += $(shell pkg-config --libs $(PKGS)) -lgif -lm
 
-.PHONY: all check test demo bench clean
+.PHONY: all check test demo bench bench-video clean
 all: build/libxto.a
 	$(BLOOD) build -o build/xtoimage-bot
 
@@ -27,6 +27,10 @@ test: build/libxto.a
 demo bench: build/libxto.a
 	$(BLOOD) build xto.examples.main -o build/showcase
 	./build/showcase $@
+
+bench-video: build/libxto.a
+	$(BLOOD) build xto.bench_video.main -o build/bench-video
+	./build/bench-video
 
 clean:
 	rm -rf build

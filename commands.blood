@@ -1,6 +1,7 @@
 namespace xto
 
 pub struct State {
+    priv sent: Map<str, SentFile> = Map.new()
     priv last_ms: Map<u64, u64> = Map.new()
     priv themes: Map<u64, bool> = Map.new()
 }
@@ -48,7 +49,7 @@ priv fn privacy_text(cfg: Config) -> str {
     message.push("For /video, the clip is downloaded from X’s video CDN and combined with the image in temporary files that are deleted right after. ")
     message.push("Rendered images, videos and messages go through Telegram. Only public posts are supported. ")
     message.push("This bot has no public gallery and does not save post content or images to disk. ")
-    message.push("It keeps bounded cooldown/theme state in memory until restart. Service providers have their own retention policies. ")
+    message.push("It keeps cooldowns, themes and up to 32 Telegram file IDs with input fingerprints and delivery metadata in memory until eviction or restart. Service providers have their own retention policies. ")
     message.push("Only share content you have permission to reuse.")
     message
 }

@@ -1,4 +1,4 @@
-// cc -std=c11 tests/picture.c native/picture.c $(pkg-config --cflags --libs cairo libpng libjpeg libwebpdemux libwebp) -lgif -o test-picture
+// cc -std=c11 tests/picture.c native/picture.c $(pkg-config --cflags --libs cairo libpng libjpeg libwebpdemux libwebp) -lgif -lm -o test-picture
 #include <assert.h>
 #include <cairo.h>
 #include <stdint.h>
@@ -112,6 +112,21 @@ static void rotated_jpeg(cairo_t *cr) {
     assert(xto_picture(cr, data, size, 0, 0, 16, 16, 0));
     assert(pixel(cr, 3, 4) == 0 && pixel(cr, 8, 4) == 0xff000000);
     assert(pixel(cr, 8, 12) == 0xffffffff && pixel(cr, 12, 12) == 0);
+    // Force a non-power-of-two reduction after IDCT and check both
+    // orientation and the centered horizontal bounds.
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    assert(xto_picture(cr, data, size, 0, 0, 16, 12, 0));
+    assert(pixel(cr, 4, 2) == 0 && pixel(cr, 5, 2) == 0xff000000);
+    assert(pixel(cr, 10, 10) == 0xffffffff && pixel(cr, 11, 10) == 0);
+#if __has_include(<stb/stb_image_resize2.h>)
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    assert(xto_picture(cr, data, size, 0, 0, 15, 12, 0));
+    assert(pixel(cr, 4, 2) == 0xff000000 && pixel(cr, 10, 2) == 0);
+#endif
     free(data);
 }
 

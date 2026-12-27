@@ -67,6 +67,14 @@ priv layer Offline(webhook: bool, clip: Vec<u8>, kind: str): Transport needs { s
         let caption = fields.get("caption") ?? ""
         assert caption.starts_with("@jack\nhttps://x.com/jack/status/20")
         assert (try std.json.Doc.parse(fields.get("reply_markup") ?? "")).is_ok()
+        if field.is_empty() {
+            assert data.is_empty()
+            let mode = if kind == "gif" { "animation" } else if kind == "video" { "video" } else { "document" }
+            assert fields.lookup(mode) == .Some("saved-$mode")
+            std.sys.Env.TestControl.set("reused", mode)
+            if kind == "photo" { return response_json("{}", 400) }
+            return response_json(r#"{"ok":true,"result":{}}"#)
+        }
         std.sys.Env.TestControl.set(field, filename)
         if kind == "photo" {
             assert data.len() > 1000 && std.bytes.load_u32_be(data, 0) == 0x89504e47
@@ -79,6 +87,7 @@ priv layer Offline(webhook: bool, clip: Vec<u8>, kind: str): Transport needs { s
         } else {
             assert data.len() > 1000 && std.bytes.load_u32_be(data, 4) == 0x66747970
             assert fields.lookup("width") == .Some("1080") && fields.contains("height")
+            std.sys.Env.TestControl.set("height", fields.get("height") ?? "")
             assert caption.contains("first 60") && !caption.contains("still previews")
             if kind == "gif" {
                 assert req.url.ends_with("/sendAnimation") && !fields.contains("supports_streaming")
@@ -86,7 +95,7 @@ priv layer Offline(webhook: bool, clip: Vec<u8>, kind: str): Transport needs { s
                 assert req.url.ends_with("/sendVideo") && fields.lookup("supports_streaming") == .Some("true")
             }
         }
-        response_json(r#"{"ok":true,"result":{}}"#)
+        response_json(r#"{"ok":true,"result":{"document":{"file_id":"saved-document"},"animation":{"file_id":"saved-animation"},"video":{"file_id":"saved-video"}}}"#)
     }
 }
 
@@ -112,6 +121,13 @@ test "bot: startup to update filtering, group topic, theme, photo fallback and c
             assert std.sys.Env.var("document") == .Some("x-20-dark.png")
             handle(mut state, cfg, updates.messages[1], username, false)
             assert (std.sys.Env.var("reply") ?? "").contains("Please wait")
+            assert state.sent.is_empty() // Don't remember a rejected photo as a document.
+            let action = Action { mode: "document", dark: true, id: "20" }
+            assert convert(mut state, cfg, updates.messages[1], action)?
+            std.sys.Env.TestControl.set("document", "")
+            assert convert(mut state, cfg, updates.messages[1], action)?
+            assert std.sys.Env.var("reused") == .Some("document")
+            assert std.sys.Env.var("document") == .Some("x-20-dark.png")
             acknowledge(cfg, updates.messages[1].update_id + 1)
             assert (std.sys.Env.var("ack") ?? "").contains("\"offset\":13")
         }
@@ -143,10 +159,63 @@ test "bot: MP4 validation, real rounded card composition and Telegram video vs a
                 } else {
                     let field = if kind == "gif" { "animation" } else { "video" }
                     assert std.sys.Env.var(field) == .Some("x-20-light.mp4")
+                    // No executable is needed on a validated hit.
+                    let repeat = Config { token: "123:test", ffmpeg: "/missing/ffmpeg" }
+                    assert convert(mut state, repeat, msg, Action { mode: "video", id: "20" })?
+                    assert std.sys.Env.var("reused") == .Some(field)
                 }
             }
         }
     }
+}
+
+@timeout(ms: 60_000)
+test "bot: a fallback video is delivered but a repeat probes again" {
+    provide { std.sys.Host, Draw } {
+        let program = std.sys.which("ffmpeg", .BinaryOnly)
+        assert program.is_some() == video_available()
+        let .Some(ffmpeg) = program else { return }
+        let temp = std.r#test.TempDir.with_prefix("retry")?
+        defer std.r#test.TempDir.close(move temp)?
+        let clip = video_fixture_clip(temp.path(), "color=c=red:s=320x320:r=25:d=1")?
+        let cfg = Config { token: "123:test", ffmpeg }
+        provide { std.sys.Env.Test, Offline(false, clip, "video") } {
+            let state = State {}
+            let msg = poll(cfg, 11)?.messages[1].clone()
+            let action = Action { mode: "video", id: "20" }
+            provide { ProbeTimeout } { assert convert(mut state, cfg, msg, action)? }
+            let fallback = std.sys.Env.var("height")
+            assert fallback.is_some() && state.sent.is_empty()
+            assert convert(mut state, cfg, msg, action)?
+            assert std.sys.Env.var("height") != fallback && state.sent.len() == 1
+        }
+    }
+}
+
+test "bot: reuse the largest Telegram photo, not a thumbnail" {
+    let response = response_json(r#"{"ok":true,"result":{"photo":[{"width":1080,"file_id":"full"},{"width":90,"file_id":"small"}]}}"#)
+    assert file_id(result(response)?, "photo") == "full"
+}
+
+test "bot: file reuse is scoped to chat, mode, theme, post and downloaded content" {
+    let card = demo_card("image-rich")
+    let action = Action { mode: "photo" }
+    let assets = Assets {}
+    let key = delivery_key(1, action, card, assets)
+    assert key != delivery_key(2, action, card, assets)
+    assert key != delivery_key(1, Action { mode: "document" }, card, assets)
+    assert key != delivery_key(1, Action { mode: "photo", dark: true }, card, assets)
+    assets.images.insert("first", [1])
+    let with_image = delivery_key(1, action, card, assets)
+    assert key != with_image
+    assets.images.insert("first", [2])
+    assert with_image != delivery_key(1, action, card, assets)
+    assets.images = Map.new()
+    assets.source = [1]
+    assert key != delivery_key(1, action, card, assets)
+    assets.source = []
+    card.quote.text = "edited"
+    assert key != delivery_key(1, action, card, assets)
 }
 
 test "bot: caption warnings are scoped, deduplicated and bounded" {

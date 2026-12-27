@@ -25,6 +25,8 @@ sudo apt install build-essential clang pkg-config ca-certificates libcurl4-opens
 make
 ```
 
+For faster high-quality image downscaling, install `libstb-dev` **before building** on systems that ship `stb/stb_image_resize2.h` (e.g. Debian 13). The build uses its separable Catmull–Rom filter when available and otherwise keeps Cairo’s best filter. Run `make clean` if you change headers after building.
+
 The executable is `build/xtoimage-bot`. Keep the shared libraries and fonts installed on the target host. `ffmpeg` with libx264 and AAC is optional; without it the bot explains that `/video` is unavailable.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather). Keep the token private.
@@ -97,6 +99,7 @@ For the official API, set `POST_PROVIDER=x_api` and `X_BEARER_TOKEN` using your 
 - Provider responses are capped at 2 MB, images at 8 MB and 16 megapixels. The decoder accepts JPEG, PNG, WebP and GIF. Only pixels and plain text are drawn, not markup or source metadata. Keep system codecs updated.
 - Polls request up to 32 updates. Within a conversion, transfers share a connection pool and duplicate media URLs are fetched once. Requests have a 20-second budget (60 for MP4 downloads). The conversion budget is 90 seconds for images and 240 for videos.
 - ffmpeg only reads local files with explicit input formats. A private workspace holds the card, mask, clip and result temporarily and is removed after encoding. Private temporary directories may still be disk-backed.
+- A repeat in the same chat can reuse a Telegram file ID. The bot still checks the provider and downloads the media each time. It keeps up to 32 file IDs, delivery metadata and SHA-256 fingerprints of the chat, theme, mode, post and asset inputs in memory until eviction or restart. It does not cache the media or post text. A changed input triggers a fresh render.
 - No image archive or public gallery is kept. Themes and cooldowns are each capped at 10,000 users in memory. Logs omit tokens, URLs, message text and raw service errors. Results travel through Telegram; upstream services have their own retention policies.
 
 Only share content you have permission to reuse, and keep attribution. Snapshots don’t track edits or deletions. See X’s [display requirements](https://docs.x.com/developer-terms/display-requirements), [developer guidelines](https://docs.x.com/developer-terms/developer-policy) and [terms](https://x.com/en/tos). Inspired by the link-to-image flow at xtoimage.com; this implementation is independent of that site, Telegram, X and FxEmbed.
@@ -108,6 +111,7 @@ make check   # Blood checks and lint
 make test    # native decoder tests and Blood release tests; ffmpeg tests run if installed
 make demo    # regenerate the three README cards
 make bench   # median warm render time for each card
+make bench-video  # 3 compositions per synthetic 6-second video/GIF (requires ffmpeg)
 ```
 
 `main.blood` connects polling and delivery (`telegram.blood`), command and access checks (`commands.blood`, `urls.blood`, `config.blood`), provider normalization (`providers.blood`), downloads (`network.blood`, `http.blood`), layout (`render.blood`) and compositing (`video.blood`). `native/` binds libcurl, drawing primitives and codecs. Tests use a fake transport, local fixtures and synthetic clips; no credentials or external requests are needed.
@@ -120,4 +124,6 @@ On a Ryzen 7 7735H running Linux, these were the median times for 20 renders aft
 | Reply with image, dark | 50.2 ms | 17.4 ms |
 | Images and quote, light | 50.5 ms | 67.6 ms |
 
-The native renderer uses Cairo’s highest-quality downscaling filter for attachments. This costs more CPU on cards with large source images, and the adaptive layout can produce taller cards. The benchmark starts with the same fictional posts and in-memory PNG artwork and ends with an encoded card. It excludes process startup, disk I/O, network traffic, Telegram delivery and video encoding. Fonts and hardware affect the results.
+These historical results use Cairo’s highest-quality downscaling filter. The benchmark starts with the same fictional posts and in-memory PNG artwork and ends with an encoded card. It excludes process startup, disk I/O, network traffic, Telegram delivery and video encoding. Fonts and hardware affect the results.
+
+`make bench-video` measures a fresh `/video` composition with landscape and portrait clips with audio, then a silent animation beside an image. It includes probing, card and cover rendering, temporary files, encoding and reading the MP4, not input generation, network traffic or Telegram file reuse.
